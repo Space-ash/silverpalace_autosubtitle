@@ -30,26 +30,31 @@ BACKENDS = (
 
 
 class TimedOCR:
-    def __init__(self, images):
+    def __init__(self, images, ocr_ms):
         self.images = images
+        self.ocr_ms = ocr_ms
         self.now = 0
         self.pending = None
 
     def submit(self, _, ticket, image, *_args):
         assert self.pending is None
-        line = int(image is self.images[1])
-        hit = Match("精确匹配", 100, Line(str(line), TEXTS[line], f"Fixture {line}"))
+        line = int(image is self.images[-1])
+        if image is self.images[0] or line:
+            hit = Match("精确匹配", 100, Line(str(line), TEXTS[line], f"Fixture {line}"))
+        else:
+            hit = Match("可能仍在逐字显示")
+        done = self.now + self.ocr_ms + 1
         timing = replace(
             ticket.timing,
             started_at=self.now / 1000,
-            recognized_at=(self.now + 223) / 1000,
-            finished_at=(self.now + 224) / 1000,
-            ocr_ms=223,
+            recognized_at=(done - 1) / 1000,
+            finished_at=done / 1000,
+            ocr_ms=self.ocr_ms,
             match_ms=1,
         )
         future = Future()
-        result = Result(ticket, Reading(TEXTS[line], 0.98), hit, 223, 1, timing)
-        self.pending = self.now + 224, future, result
+        result = Result(ticket, Reading(TEXTS[line], 0.98), hit, self.ocr_ms, 1, timing)
+        self.pending = done, future, result
         return future
 
     def complete(self):
@@ -61,11 +66,11 @@ class TimedOCR:
         return True
 
 
-def simulate(images, target, backend, read_ms, source_interval, phase, mode):
-    accelerated = mode != "baseline"
-    notify = mode == "full"
-    session = Session(target, backend, 1, notify)
-    pool = TimedOCR(images)
+def simulate(images, target, backend, read_ms, source_interval, phase, mode, *, animate=False):
+    accelerated = mode != "baseline" and not animate
+    notify = mode in ("events", "full")
+    session = Session(target, backend, 1, mode == "full")
+    pool = TimedOCR(images, 177 if animate else 223)
     flow = Pipeline(pool)
     advance_at = 1000 + phase
     text_at = advance_at + 40
@@ -74,21 +79,26 @@ def simulate(images, target, backend, read_ms, source_interval, phase, mode):
     pending = state = None
     snap = Snapshot(session)
     examined_at = 0
-    for now in range(1900):
+    for now in range(2300 if animate else 1900):
         pool.now = now
         if accelerated and now == advance_at:
             due = now
         frame_ready = False
         if pending is not None and now == pending[0]:
             _, captured, burst = pending
-            line = int(captured >= text_at)
+            if animate:
+                line = min(3, 1 + (captured - text_at) // 109) if captured >= text_at else 0
+            else:
+                line = int(captured >= text_at)
             snap = Snapshot(
                 session,
                 snap.sequence + 1,
                 timestamp=now / 1000,
                 read_ms=read_ms,
                 image=images[line],
-                input_at=advance_at / 1000 if advance_at <= captured <= advance_at + 500 else None,
+                input_at=advance_at / 1000
+                if not animate and advance_at <= captured <= advance_at + 500
+                else None,
                 boosted=burst,
                 captured_at=captured / 1000,
             )
@@ -96,7 +106,10 @@ def simulate(images, target, backend, read_ms, source_interval, phase, mode):
             frame_ready = True
         if pending is None and now >= due:
             burst = accelerated and advance_at <= now < advance_at + BURST_SECONDS * 1000
-            due = now + round((BURST_INTERVAL if burst else BASE_INTERVAL) * 1000)
+            interval = (
+                110 if animate else round((BURST_INTERVAL if burst else BASE_INTERVAL) * 1000)
+            )
+            due = now + interval
             captured = now // source_interval * source_interval if source_interval else now
             if captured > source_at:
                 pending = (now + read_ms, captured, burst)
@@ -111,6 +124,7 @@ def simulate(images, target, backend, read_ms, source_interval, phase, mode):
             ui_ready
             and state
             and state.result
+            and state.result.match.line
             and state.result.match.line.id == "1"
             and examined_at >= snap.timestamp
         ):
@@ -119,13 +133,27 @@ def simulate(images, target, backend, read_ms, source_interval, phase, mode):
     raise AssertionError("synthetic subtitle never appeared")
 
 
-def scheduling():
-    images = tuple(strip(text=text) for text in TEXTS)
+def scheduling(animate=False):
+    texts = (TEXTS[0], TEXTS[1][:6], TEXTS[1][:12], TEXTS[1]) if animate else TEXTS
+    images = tuple(strip(text=text) for text in texts)
     regions = tuple(locate(image) for image in images)
     assert all(region is not None for region in regions)
+    areas = dict(zip(map(id, images), regions, strict=True))
     rect = Rect(0, 0, 2560, 1440)
     target = Target(1, 2, rect, rect, rect, "fixture", 96)
-    with patch.object(pipeline, "locate", lambda image, _: regions[int(image is images[1])]):
+    with patch.object(pipeline, "locate", lambda image, _: areas[id(image)]):
+        if animate:
+            print(
+                "BitBlt without input, 218 ms of evolving text, 110 ms capture cadence, 177 ms OCR"
+            )
+            for mode in ("baseline", "events", "full"):
+                totals = [
+                    simulate(images, target, 2, 10, 0, phase, mode, animate=True)[1]
+                    for phase in range(110)
+                ]
+                p50, p95 = percentiles(totals)
+                print(f"{mode:9s} changed frame to display P50/P95: {p50:.0f}/{p95:.0f} ms (n=110)")
+            return
         print("Backend / mode        input P50/P95   detected frame P50/P95 (ms, n=100)")
         for index, (backend, read_ms, source_interval) in enumerate(BACKENDS):
             for mode in ("baseline", "burst", "full"):
@@ -160,8 +188,11 @@ def cpu_ocr(prewarm):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ocr", choices=("cold", "prewarm"))
+    parser.add_argument(
+        "--visual", action="store_true", help="Measure gradual text changes without input"
+    )
     options = parser.parse_args()
     if options.ocr:
         cpu_ocr(options.ocr == "prewarm")
     else:
-        scheduling()
+        scheduling(options.visual)

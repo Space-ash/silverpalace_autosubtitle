@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from math import ceil
 from statistics import median
 from threading import Lock
+from typing import Literal
 
 trace = logging.getLogger("spas.subtitle.latency")
 CATEGORIES = (
@@ -14,10 +15,12 @@ CATEGORIES = (
     ("normal", "常规识别"),
     ("retry", "重试上屏"),
     ("discard", "丢弃"),
-    ("speculative", "提前 OCR 上屏"),
+    ("speculative", "按键提前 OCR 上屏"),
+    ("visual", "画面提前 OCR 上屏"),
     ("candidate", "剧情候选快速命中"),
     ("warmup", "后台预热"),
 )
+EarlySource = Literal["input", "visual"]
 
 
 @dataclass(frozen=True)
@@ -29,7 +32,7 @@ class Timing:
     input_at: float | None = None
     read_ms: float = 0
     attempt: int = 1
-    speculative: bool = False
+    early_source: EarlySource | None = None
     started_at: float | None = None
     recognized_at: float | None = None
     finished_at: float | None = None
@@ -41,6 +44,10 @@ class Timing:
     match_ms: float = 0
     cold: bool = False
     outline_at: float | None = None
+
+    @property
+    def speculative(self):
+        return self.early_source is not None
 
     def stages(self, end):
         outcome = "上屏" if self.presented_at is not None else "丢弃"
@@ -80,15 +87,15 @@ class Latency:
         self.samples = defaultdict(lambda: deque(maxlen=256))
         self.last = None
         self.advances = 0
-        self.early_submissions = 0
+        self.early_submissions = defaultdict(int)
 
     def advance(self):
         with self.lock:
             self.advances += 1
 
-    def submitted_early(self):
+    def submitted_early(self, source: EarlySource):
         with self.lock:
-            self.early_submissions += 1
+            self.early_submissions[source] += 1
 
     def record(self, kind, timing, end, key):
         stages = timing.stages(end)
@@ -108,9 +115,14 @@ class Latency:
         with self.lock:
             samples = {kind: tuple(values) for kind, values in self.samples.items()}
             last = self.last
-            advances, early = self.advances, self.early_submissions
+            advances = self.advances
+            keys = self.early_submissions["input"]
+            visual = self.early_submissions["visual"]
         lines = [
-            f"推进输入 {advances} 次  ·  提前 OCR 提交 {early} 次",
+            (
+                f"推进输入 {advances} 次  ·  提前 OCR 提交 {keys + visual} 次"
+                f"（按键 {keys} / 画面 {visual}）"
+            ),
             f"输入采样 {input_samples} 次",
             "",
             "最近一次上屏",

@@ -7,7 +7,7 @@ from threading import Event, Thread
 from time import perf_counter
 
 from .detection import STABLE_SECONDS, Gate, locate
-from .latency import Timing
+from .latency import EarlySource, Timing
 from .model import Match
 from .ocr import engine, warmup
 from .reading import Reading, read_region
@@ -170,8 +170,9 @@ class Pipeline:
                 and snap.timestamp > self.ticket.timestamp
             ):
                 self.confirmations += 1
+                required_frames = 2 if self.ticket.timing.early_source == "input" else 1
                 if not self.ticket.timing.speculative or (
-                    self.confirmations >= 2
+                    self.confirmations >= required_frames
                     and snap.timestamp >= self.gate.stable_since + STABLE_SECONDS
                 ):
                     self.confirmed_at = perf_counter()
@@ -246,23 +247,23 @@ class Pipeline:
                     if (hit and hit.retry) or (not hit and result.reading.confidence < 0.85):
                         self.gate.retry(now)
                 self.update(hit.reason if hit else "已识别", result)
+        early_source = None
         if self.session and self.session.low_latency:
             ready = self.gate.ready(snap.timestamp)
-            early = (
+            if (
                 not ready
-                and snap.boosted
-                and snap.input_at is not None
-                and self.gate.reference is not None
                 and not self.gate.attempts
                 and self.speculated_generation != self.gate.generation
-            )
-        else:
-            early = False
-        if (ready or early) and can_submit and self.job is None:
-            self.submit(snap, early)
+            ):
+                if self.gate.reference is not None and snap.boosted and snap.input_at is not None:
+                    early_source = "input"
+                elif self.gate.observations >= 2:
+                    early_source = "visual"
+        if (ready or early_source) and can_submit and self.job is None:
+            self.submit(snap, early_source)
         return self.state
 
-    def submit(self, snap, early):
+    def submit(self, snap, early_source: EarlySource | None):
         enhanced = self.gate.attempts > 0
         after_speculation = self.speculated_generation == self.gate.generation
         timing = Timing(
@@ -273,25 +274,25 @@ class Pipeline:
             input_at=self.input_at,
             read_ms=snap.read_ms,
             attempt=self.gate.attempts + 1 + int(after_speculation),
-            speculative=early,
+            early_source=early_source,
             outline_at=self.outline_at,
         )
         self.ticket = Ticket(
             self.session, self.gate.generation, snap.sequence, snap.timestamp, timing
         )
         trace.debug(
-            "ocr_request %s attempt=%d early=%s", self.ticket.trace_id, timing.attempt, early
+            "ocr_request %s attempt=%d early=%s", self.ticket.trace_id, timing.attempt, early_source
         )
         self.confirmed_at = None
         self.confirmations = 0
-        if early:
+        if early_source:
             self.speculated_generation = self.gate.generation
             if self.latency is not None:
-                self.latency.submitted_early()
+                self.latency.submitted_early(early_source)
         else:
             self.stable_job_generation = self.gate.generation
         self.gate.sent()
-        self.update("识别中 · 等待后续画面确认" if early else "识别中")
+        self.update("识别中 · 等待后续画面确认" if early_source else "识别中")
         self.job = self.pool.submit(
             evaluate,
             self.ticket,

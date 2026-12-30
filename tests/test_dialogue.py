@@ -212,6 +212,53 @@ def test_latency_restarts_after_a_stable_unmatched_line_without_a_blank_frame():
     assert flow.ticket.timing.input_at == 8.9
 
 
+def test_visual_early_ocr_confirms_latest_outline_without_input():
+    screen = Rect(0, 0, 2560, 1440)
+    session = Session(Target(10, 20, screen, screen, screen, "fixture", 96), 2, 1, True)
+    pool = Delayed()
+    flow = Pipeline(pool)
+    partial, complete = sample_image("我们明天"), sample_image("我们明天再见")
+
+    def step(n, when, image=complete):
+        return flow.step(Snapshot(session, n, timestamp=when, image=image), when)
+
+    step(1, 1.0, partial)
+    step(2, 1.1)
+    assert flow.job is None  # Two different outlines don't qualify.
+    step(3, 1.2)
+    ticket = flow.ticket
+    assert ticket.timing.early_source == "visual"
+    assert ticket.timing.candidate_at - ticket.timing.outline_at == pytest.approx(0.1)
+    hit = Match("精确匹配", 100, Line("1", "我们明天再见", "See you tomorrow."))
+    pool.job.set_result(Result(ticket, Reading("我们明天再见", 1), hit, 1, 1))
+    assert not step(3, 1.2).result  # Completion alone cannot show English.
+    assert not step(4, 1.24).result  # Later frame arrives before the stability threshold.
+    assert step(5, 1.26).result.ticket == ticket
+
+
+def test_visual_early_ocr_never_shows_after_another_outline_change():
+    screen = Rect(0, 0, 2560, 1440)
+    session = Session(Target(10, 20, screen, screen, screen, "fixture", 96), 2, 1, True)
+    pool = Delayed()
+    flow = Pipeline(pool)
+    a, b = sample_image(), sample_image("我们明天再见")
+
+    def step(n, when, image):
+        return flow.step(Snapshot(session, n, timestamp=when, image=image), when)
+
+    step(1, 1.0, a)
+    step(2, 1.1, a)
+    ticket = flow.ticket
+    assert ticket.timing.early_source == "visual"
+    step(3, 1.2, b)
+    pool.job.set_result(
+        Result(ticket, Reading("旧句", 1), Match("精确匹配", 100, Line("1", "旧句", "Old.")), 1, 1)
+    )
+    assert not step(4, 1.3, b).result
+    assert flow.discarded == 1
+    assert flow.ticket.generation != ticket.generation
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_speculative_fuzzy_hit_falls_back_and_off_keeps_legacy_wait(enabled):
     screen = Rect(0, 0, 2560, 1440)

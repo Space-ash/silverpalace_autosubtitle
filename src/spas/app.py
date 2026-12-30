@@ -127,7 +127,7 @@ class Panel(QWidget):
         self.accelerate = QCheckBox("按键加速识别")
         self.accelerate.setChecked(True)
         self.accelerate.setToolTip(
-            "空格、F 和鼠标左键触发短时加速。停止监听后可切换对照。两档均可统计推进耗时。"
+            "空格、F 和左键短时加快采集。中文字幕轮廓连续出现也可提前识别。停止监听后可切换对照。"
         )
         self.mode.currentIndexChanged.connect(self.mode_changed)
         self.start = QPushButton("开始测试")
@@ -375,10 +375,14 @@ class Panel(QWidget):
         )
         if timing.cold:
             kind = "cold"
+        elif timing.attempt > 1:
+            kind = "retry"
+        elif timing.early_source == "input":
+            kind = "speculative"
+        elif timing.early_source == "visual":
+            kind = "visual"
         else:
-            kind = (
-                "retry" if timing.attempt > 1 else "speculative" if timing.speculative else "normal"
-            )
+            kind = "normal"
         self.latency.record(kind, timing, timing.presented_at, result.ticket.trace_id)
 
     def tick(self):

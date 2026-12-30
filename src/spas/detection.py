@@ -113,6 +113,7 @@ class Gate:
     def __init__(self):
         self.reference = None
         self.generation = 0
+        self.observations = 0
         self.attempts = 0
         self.stable_since = 0
         self.retry_at = 0
@@ -122,14 +123,17 @@ class Gate:
             if self.reference is not None:
                 self.generation += 1
             self.reference = None
+            self.observations = 0
             return False
         if not same(self.reference, region):
             self.reference = region
             self.generation += 1
+            self.observations = 1
             self.attempts = 0
             self.stable_since = now
             self.retry_at = now + STABLE_SECONDS
             return False
+        self.observations += 1
         return self.ready(now)
 
     def ready(self, now):

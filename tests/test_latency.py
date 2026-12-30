@@ -39,10 +39,10 @@ def test_monotonic_stages_and_percentiles():
     assert percentiles(range(1, 21)) == (10.5, 19)
     latency = Latency()
     latency.advance()
-    latency.submitted_early()
+    latency.submitted_early("visual")
     latency.record("normal", timing, timing.presented_at, "test")
     assert "按键至上屏  545 / 545  (1)" in latency.report()
-    assert "推进输入 1 次  ·  提前 OCR 提交 1 次" in latency.report()
+    assert "推进输入 1 次  ·  提前 OCR 提交 1 次（按键 0 / 画面 1）" in latency.report()
 
 
 def test_cold_counts_toward_all_shown_without_entering_normal_distribution():
