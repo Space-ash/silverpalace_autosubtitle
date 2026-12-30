@@ -2,6 +2,7 @@ from concurrent.futures import Future
 from dataclasses import replace
 
 import numpy as np
+import pytest
 from PIL import Image, ImageDraw, ImageFont
 
 from spas.detection import Gate, locate, same
@@ -134,3 +135,87 @@ def test_skip_and_disappear_and_focus():
     pool.job.set_result(Result(old, Reading("切出", 1), None, 30, 0))
     assert step(10, b, replace(session, generation=2)).result is None
     assert flow.discarded == 2
+
+
+def test_input_without_visual_change_keeps_current_english():
+    screen = Rect(0, 0, 2560, 1440)
+    session = Session(Target(10, 20, screen, screen, screen, "fixture", 96), 2, 1, True)
+    pool = Delayed()
+    flow = Pipeline(pool)
+    a = sample_image()
+    flow.step(Snapshot(session, 1, timestamp=1.0, image=a), 1.0)
+    flow.step(Snapshot(session, 2, timestamp=1.2, image=a), 1.2)
+    ticket = flow.ticket
+    hit = Match("精确匹配", 100, Line("1", "旧句", "Current line."))
+    pool.job.set_result(Result(ticket, Reading("旧句", 1), hit, 1, 1))
+    flow.step(Snapshot(session, 3, timestamp=1.3, image=a), 1.3)
+    for n in range(4, 10):
+        timestamp = 1.3 + (n - 3) * 0.03
+        state = flow.step(
+            Snapshot(session, n, timestamp=timestamp, image=a, input_at=1.31, boosted=True),
+            timestamp,
+        )
+        assert state.result.ticket == ticket
+        assert flow.job is None
+
+
+def test_speculation_confirms_future_frames_and_discards_a_skipped_line():
+    screen = Rect(0, 0, 2560, 1440)
+    session = Session(Target(10, 20, screen, screen, screen, "fixture", 96), 2, 1, True)
+    pool = Delayed()
+    flow = Pipeline(pool)
+    a, b = sample_image(), sample_image("我们明天再见")
+    hit = Match("精确匹配", 100, Line("1", "新句", "Next line."))
+
+    def step(n, when, image, selection=session):
+        return flow.step(
+            Snapshot(selection, n, timestamp=when, image=image, input_at=1.0, boosted=True),
+            when,
+        )
+
+    assert not step(1, 1.01, a).result
+    first = flow.ticket
+    assert first.timing.speculative
+    assert not step(2, 1.05, b).result
+    assert pool.job is flow.job and flow.ticket == first
+    pool.job.set_result(Result(first, Reading("旧句", 1), hit, 1, 1))
+    # The completion itself wakes the pipeline, even without a new capture.
+    assert not step(2, 1.05, b).result and flow.discarded == 1
+    second = flow.ticket
+    assert second.generation > first.generation and second.timing.speculative
+    pool.job.set_result(Result(second, Reading("新句", 1), hit, 1, 1))
+    assert not step(2, 1.05, b).result
+    assert not step(3, 1.09, b).result
+    assert not step(4, 1.15, b).result
+    assert step(5, 1.21, b).result.ticket == second
+    assert not step(6, 1.24, None, None).result
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_speculative_fuzzy_hit_falls_back_and_off_keeps_legacy_wait(enabled):
+    screen = Rect(0, 0, 2560, 1440)
+    target = Target(10, 20, screen, screen, screen, "fixture", 96)
+    image = sample_image()
+    hit = Match("模糊匹配", 93, Line("1", "新句", "Next line."))
+    session = Session(target, 2, 1, enabled)
+    pool = Delayed()
+    flow = Pipeline(pool)
+
+    def step(n, when):
+        return flow.step(
+            Snapshot(session, n, timestamp=when, image=image, input_at=1.0, boosted=True),
+            when,
+        )
+
+    assert not step(1, 1.01).result
+    assert (flow.ticket is not None) == enabled
+    if enabled:
+        early = flow.ticket
+        pool.job.set_result(Result(early, Reading("新句", 1), hit, 1, 1))
+    assert not step(2, 1.08).result
+    assert not step(3, 1.18).result
+    current = flow.ticket
+    assert current.sequence == 3 and not current.timing.speculative
+    assert current.timing.attempt == (2 if enabled else 1)
+    pool.job.set_result(Result(current, Reading("新句", 1), hit, 1, 1))
+    assert step(4, 1.21).result.ticket == current

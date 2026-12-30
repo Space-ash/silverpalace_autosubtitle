@@ -13,7 +13,7 @@ from time import perf_counter
 
 import pywintypes
 import win32gui
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -78,6 +78,8 @@ def row(layout, *items):
 
 
 class Panel(QWidget):
+    subtitle_ready = Signal()
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("SilverPalace AutoSubtitle · 0.1.0")
@@ -124,7 +126,9 @@ class Panel(QWidget):
         self.backend.setEnabled(False)
         self.accelerate = QCheckBox("按键加速识别")
         self.accelerate.setChecked(True)
-        self.accelerate.setToolTip("空格、F 和鼠标左键触发短时加速。停止监听后可切换以对照测试。")
+        self.accelerate.setToolTip(
+            "空格、F 和鼠标左键触发短时加速。停止监听后可切换对照。两档均可统计推进耗时。"
+        )
         self.mode.currentIndexChanged.connect(self.mode_changed)
         self.start = QPushButton("开始测试")
         self.mode.setCurrentIndex(3)
@@ -179,6 +183,7 @@ class Panel(QWidget):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(40)
+        self.subtitle_ready.connect(self.refresh_subtitle, Qt.QueuedConnection)
 
     def mode_changed(self, index):
         self.backend.setEnabled(index != 0)
@@ -245,7 +250,6 @@ class Panel(QWidget):
         state = self.listener.latest
         return (
             session is not None
-            and session.low_latency
             and state.session == session
             and state.has_dialogue
             and win32gui.GetForegroundWindow() == session.target.hwnd
@@ -297,15 +301,19 @@ class Panel(QWidget):
                 self.debug.setPlainText("等待中文对白…")
                 self.tabs.setCurrentIndex(0)
                 gender = ("", "M", "F")[self.calibration.gender.currentIndex()]
+                accelerated = self.accelerate.isChecked()
                 self.listener = Listener(
                     self.worker,
                     Resolver(player=self.calibration.player.text().strip(), gender=gender),
                     self.latency,
+                    low_latency=accelerated,
+                    notify=self.subtitle_ready.emit if accelerated else None,
                 )
                 self.listener.start()
         elif self.listener:
             self.worker.select(None)
             self.listener.stop_event.set()
+            self.worker.frame_ready.set()
             self.cleanup = self.pool.submit(self.listener.join)
             self.listener = None
             self.start.setEnabled(False)
@@ -349,6 +357,10 @@ class Panel(QWidget):
             scroll = self.latency_view.verticalScrollBar().value()
             self.latency_view.setPlainText(self.latency.report())
             self.latency_view.verticalScrollBar().setValue(scroll)
+
+    def refresh_subtitle(self):
+        if self.running and self.listener is not None and self.accelerate.isChecked():
+            self.tick()
 
     def record_display(self, result, received_at):
         if result.timing is None or result.ticket == self.last_measured_ticket:
@@ -452,7 +464,7 @@ class Panel(QWidget):
                 if self.hotkeys.errors:
                     info.append("热键冲突 " + "、".join(self.hotkeys.errors))
                 if self.advance_input.error is not None:
-                    info.append(f"按键加速不可用 · Win32 {self.advance_input.error}")
+                    info.append(f"推进输入不可用 · Win32 {self.advance_input.error}")
             elif mode != 1:
                 ok = self.overlay.display(target, test_sentence(int(now - self.since)))
                 info.append("字幕样式正常，可见性需目视" if ok else "字幕样式异常")
@@ -461,9 +473,13 @@ class Panel(QWidget):
             trace.debug("display_error %s", type(exc).__name__)
             info.append("字幕窗失败 · " + type(exc).__name__)
         if mode and snap.session and snap.session.generation == self.generation:
+            cadence = (
+                f"  ·  帧间隔 {snap.interval_ms:.0f} ms" if snap.interval_ms is not None else ""
+            )
+            boost = "  ·  按键加速中" if snap.boosted else ""
             info.append(
                 f"{snap.status}  ·  {snap.sequence} 帧 / {snap.changed} 次变化  ·  "
-                f"读取 {snap.read_ms:.2f} ms"
+                f"读取 {snap.read_ms:.2f} ms{cadence}{boost}"
             )
             if snap.image is None:
                 self.preview.setText("等待新帧")

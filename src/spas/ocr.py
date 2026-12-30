@@ -36,6 +36,11 @@ def recognize(image):
     return text, score
 
 
+def warmup():
+    # Exercise the same recognition-only ONNX path as the listener.
+    engine()(np.zeros((48, 320, 3), dtype=np.uint8), use_det=False, use_cls=False)
+
+
 def sample_image(text="今晚的月亮很美"):
     from PIL import Image, ImageDraw, ImageFont
 

@@ -9,6 +9,7 @@ from threading import Lock
 
 trace = logging.getLogger("spas.subtitle.latency")
 CATEGORIES = (
+    ("shown", "全部上屏"),
     ("cold", "冷启动识别"),
     ("normal", "常规识别"),
     ("retry", "重试上屏"),
@@ -83,6 +84,8 @@ class Latency:
             self.samples[kind].append(stages)
             if timing.presented_at is not None:
                 self.last = stages
+                if kind != "cold":
+                    self.samples["shown"].append(stages)
 
     def warmup(self, milliseconds):
         trace.debug("warmup ms=%.1f", milliseconds)

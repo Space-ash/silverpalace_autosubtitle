@@ -81,5 +81,6 @@ def test_short_burst_is_coalesced_and_cleared_on_session_change():
     current = replace(session, generation=2, low_latency=False)
     worker.select(current)
     worker.advance(session, 2.5)
+    assert worker.input_at is None
     worker.advance(current, 2.6)
-    assert worker.burst_until == 0 and worker.input_at is None
+    assert worker.burst_until == 0 and worker.input_at == 2.6

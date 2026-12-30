@@ -106,11 +106,15 @@ def same(a, b):
     return tiles.max() < 35
 
 
+STABLE_SECONDS = 0.15
+
+
 class Gate:
     def __init__(self):
         self.reference = None
         self.generation = 0
         self.attempts = 0
+        self.stable_since = 0
         self.retry_at = 0
 
     def observe(self, region, now):
@@ -123,9 +127,17 @@ class Gate:
             self.reference = region
             self.generation += 1
             self.attempts = 0
-            self.retry_at = now + 0.15
+            self.stable_since = now
+            self.retry_at = now + STABLE_SECONDS
             return False
-        return self.attempts < 2 and now >= self.retry_at
+        return self.ready(now)
+
+    def ready(self, now):
+        return self.reference is not None and self.attempts < 2 and now >= self.retry_at
+
+    def retry_without_speculation(self):
+        self.attempts = 0
+        self.retry_at = self.stable_since + STABLE_SECONDS
 
     def sent(self):
         self.attempts += 1

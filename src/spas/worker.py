@@ -2,7 +2,7 @@
 
 import logging
 from dataclasses import dataclass, replace
-from threading import Condition, Thread
+from threading import Condition, Event, Thread
 from time import perf_counter
 
 # Import COM bindings on the main thread, where their atexit hooks run.
@@ -14,9 +14,10 @@ from .game import foreground
 from .geometry import Target
 
 BASE_INTERVAL = 0.1
-BURST_INTERVAL = 1 / 30
+BURST_INTERVAL = 1 / 40
 BURST_SECONDS = 0.5
 BURST_GAP = 0.1
+trace = logging.getLogger("spas.subtitle.capture")
 
 
 @dataclass(frozen=True)
@@ -39,6 +40,7 @@ class Snapshot:
     input_at: float | None = None
     boosted: bool = False
     captured_at: float | None = None
+    interval_ms: float | None = None
 
 
 def diagnose(exc):
@@ -53,6 +55,7 @@ class Worker(Thread):
     def __init__(self):
         super().__init__(name="capture")
         self.cv = Condition()
+        self.frame_ready = Event()
         self.latest = Snapshot()
         self.done = False
         self.input_at = None
@@ -65,32 +68,34 @@ class Worker(Thread):
                 self.latest = Snapshot(session, status="启动采集" if session else "未采集")
                 self.input_at = None
                 self.burst_until = 0
+                self.frame_ready.set()
                 self.cv.notify()
 
     def advance(self, session, now):
         with self.cv:
-            if (
-                self.done
-                or not session
-                or session != self.latest.session
-                or not session.low_latency
-            ):
+            if self.done or not session or session != self.latest.session:
                 return
             self.input_at = now
-            if now >= self.burst_until + BURST_GAP:
+            new_burst = session.low_latency and now >= self.burst_until + BURST_GAP
+            if new_burst:
                 self.burst_until = now + BURST_SECONDS
                 self.burst += 1
                 self.cv.notify()
+        trace.debug(
+            "advance_input session=%d at=%.6f new_burst=%s", session.generation, now, new_burst
+        )
 
     def publish(self, snap):
         with self.cv:
             if snap.session == self.latest.session and not self.done:
                 self.latest = snap
+                self.frame_ready.set()
 
     def shutdown(self):
         with self.cv:
             self.latest = Snapshot()
             self.done = True
+            self.frame_ready.set()
             self.cv.notify()
         self.join()
 
@@ -109,6 +114,7 @@ class Worker(Thread):
                 with self.cv:
                     if self.latest.session == session:
                         self.latest = Snapshot(session, status="窗口变化，等待恢复")
+                        self.frame_ready.set()
                         self.cv.wait(timeout=0.1)
         finally:
             comtypes.CoUninitialize()
@@ -143,7 +149,7 @@ class Worker(Thread):
                     break
                 if image is not None:
                     last_frame, delay = now, 0.5
-                    captured_at = getattr(camera, "frame_at", None) or now
+                    captured_at = getattr(camera, "frame_at", None) or before
                     changed = old.image is not None and not np.array_equal(image, old.image)
                     status = "近黑帧，需换场景复测" if image.max() < 8 else "已取帧"
                     self.publish(
@@ -160,6 +166,9 @@ class Worker(Thread):
                             else None,
                             boosted=boosted,
                             captured_at=captured_at,
+                            interval_ms=(captured_at - old.captured_at) * 1000
+                            if old.captured_at is not None
+                            else None,
                         )
                     )
                 elif now - last_frame > 2:
