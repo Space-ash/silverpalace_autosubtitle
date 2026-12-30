@@ -1,5 +1,4 @@
-from ctypes import addressof
-from ctypes.wintypes import MSG
+from ctypes import windll
 from types import SimpleNamespace
 
 import numpy as np
@@ -80,6 +79,9 @@ def test_panel_waits_for_latest_frame_before_showing_new_result(monkeypatch):
         panel.listener.latest = State(session, 1, "精确匹配", result, observed_at=1.2)
         assert panel.dialogue(frame, []) == "See you tomorrow."
         assert "我们明天再见" in panel.debug.toPlainText()
+        panel.rendered_ticket = ticket
+        assert not panel.overlay.isVisible()
+        assert panel.dialogue(frame, []) == ""
     finally:
         panel.listener = None
         panel.close()
@@ -99,16 +101,19 @@ def test_f8_native_message_pauses_and_restarts_capture(monkeypatch):
         panel.windows.setCurrentIndex(1)
         panel.start.click()
         previous = panel.worker.latest.session
-        monkeypatch.setattr(panel.hotkeys, "attach", lambda _hwnd: None)
-        panel.hotkeys.hwnd = int(panel.winId())
-        panel.hotkeys.registered.add(1)
-        message = MSG()
-        message.message = 0x0312
-        message.wParam = 1
-        assert panel.nativeEvent(b"windows_generic_MSG", addressof(message)) == (True, 0)
+        assert panel.hotkeys.enabled
+        panel.hotkeys.registered.update({1, 4})
+
+        def post_hotkey(key, modifiers, vk):
+            assert windll.user32.PostThreadMessageW(
+                windll.kernel32.GetCurrentThreadId(), 0x0312, key, (vk << 16) | modifiers
+            )
+            qt.processEvents()
+
+        post_hotkey(1, 0, 0x77)
         assert panel.paused and panel.worker.latest.session is None
         assert not panel.overlay.isVisible()
-        assert panel.nativeEvent(b"windows_generic_MSG", addressof(message)) == (True, 0)
+        post_hotkey(4, 6, 0x50)
         assert not panel.paused and panel.worker.latest.session.generation > previous.generation
     finally:
         monkeypatch.undo()

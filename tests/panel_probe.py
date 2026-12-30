@@ -2,15 +2,21 @@
 
 import argparse
 import time
+from ctypes import windll
 from statistics import median
 
 from live import score_overlay, select_game
 from PySide6.QtWidgets import QApplication
 
 from spas.app import Panel
+from spas.game import foreground
 
 
-def probe(seconds, backend, wait_text):
+def pressed(vk):
+    return bool(windll.user32.GetAsyncKeyState(vk) & 0x8000)
+
+
+def probe(seconds, backend, wait_text, wall_seconds, test_caption):
     app = QApplication([])
     app.setQuitOnLastWindowClosed(False)
     identity = select_game()
@@ -23,6 +29,9 @@ def probe(seconds, backend, wait_text):
         panel.close()
         raise RuntimeError("Client no longer present")
     panel.backend.setCurrentIndex(backend)
+    if test_caption:
+        # Exercise the real overlay and hotkeys without needing a Wiki match.
+        panel.dialogue = lambda _snap, _info: "SPAS shortcut test"
     active = shown = 0.0
     results = []
     displayed = set()
@@ -33,15 +42,44 @@ def probe(seconds, backend, wait_text):
     samples = 0
     start = prev = time.perf_counter()
     mode = None
+    f8_down = False
+    f8_presses = 0
+    alternate_down = False
+    alternate_presses = 0
+    pauses = 0
+    previous_pause = False
     try:
         panel.start.click()
         print("Waiting for foreground", flush=True)
         last_visible = None
-        while active < seconds and time.perf_counter() - start < 260:
+        while active < seconds and time.perf_counter() - start < wall_seconds:
             app.processEvents()
             time.sleep(0.015)
             now = time.perf_counter()
             dt, prev = now - prev, now
+            if foreground(identity):
+                down = pressed(0x77)
+                if down and not f8_down:
+                    f8_presses += 1
+                    print("Physical F8 down", f8_presses, flush=True)
+                f8_down = down
+                alternate = all(pressed(vk) for vk in (0x10, 0x11, 0x50))
+                if alternate and not alternate_down:
+                    alternate_presses += 1
+                    print("Physical Ctrl+Shift+P down", alternate_presses, flush=True)
+                alternate_down = alternate
+            else:
+                f8_down = False
+                alternate_down = False
+            if panel.paused and not previous_pause:
+                pauses += 1
+                print(
+                    "Hotkey paused",
+                    not panel.overlay.isVisible(),
+                    panel.worker.latest.session is None,
+                    flush=True,
+                )
+            previous_pause = panel.paused
             if mode != (bool(panel.target), panel.paused, panel.hidden_text):
                 mode = (bool(panel.target), panel.paused, panel.hidden_text)
                 print(
@@ -115,6 +153,12 @@ def probe(seconds, backend, wait_text):
             round(shown, 1),
             "ocr_median",
             round(median(ocr)) if ocr else "-",
+            "physical_f8",
+            f8_presses,
+            "physical_alt",
+            alternate_presses,
+            "pauses",
+            pauses,
             flush=True,
         )
     finally:
@@ -127,5 +171,7 @@ if __name__ == "__main__":
     parser.add_argument("--seconds", type=int, default=40)
     parser.add_argument("--backend", type=int, choices=range(3), default=2)
     parser.add_argument("--wait-text", action="store_true")
+    parser.add_argument("--wall-seconds", type=int, default=150)
+    parser.add_argument("--test-caption", action="store_true")
     args = parser.parse_args()
-    probe(args.seconds, args.backend, args.wait_text)
+    probe(args.seconds, args.backend, args.wait_text, args.wall_seconds, args.test_caption)

@@ -88,10 +88,11 @@ class Panel(QWidget):
         self.preview_time = 0
         self.last_stats = ""
         self.listener = None
-        self.hotkeys = Hotkeys()
+        self.hotkeys = Hotkeys(self.handle_hotkey)
         self.paused = self.hidden_text = False
         self.import_job = self.cleanup = None
         self.last_ticket = None
+        self.rendered_ticket = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(26, 22, 26, 24)
         layout.setSpacing(12)
@@ -119,7 +120,10 @@ class Panel(QWidget):
         row(layout, self.mode, self.backend, self.start)
         self.state = label("尚未开始", "gold")
         layout.addWidget(self.state)
-        self.stats = label("F8 暂停或恢复    ·    F10 隐藏或显示    ·    Ctrl+F8 重新识别", "hint")
+        self.stats = label(
+            "F8 或 Ctrl+Shift+P 暂停或恢复    ·    F10 隐藏或显示    ·    Ctrl+F8 重新识别",
+            "hint",
+        )
         layout.addWidget(self.stats)
         self.preview = label("中文区域预览  ·  仅在目标前台时更新", "image")
         self.preview.setAlignment(Qt.AlignCenter)
@@ -200,18 +204,21 @@ class Panel(QWidget):
             self.start.setEnabled(self.job is None)
             self.import_button.setEnabled(True)
 
-    def nativeEvent(self, event_type, message):
-        key = self.hotkeys.command(message) if hasattr(self, "hotkeys") else None
-        if not key:
-            return super().nativeEvent(event_type, message)
-        if key == 1:
+    def handle_hotkey(self, key):
+        if (
+            not self.running
+            or self.mode.currentIndex() != 3
+            or not foreground(self.windows.currentData())
+        ):
+            return
+        if key in (1, 4):
             self.paused = not self.paused
         elif key == 2:
             self.hidden_text = not self.hidden_text
+            self.rendered_ticket = None
         elif key == 3 and not self.paused:
             self.target = None
         self.tick()
-        return True, 0
 
     def populate(self):
         old = self.windows.currentData()
@@ -286,6 +293,8 @@ class Panel(QWidget):
                 f"识别 {result.ocr_ms:.0f} ms    匹配 {result.match_ms:.1f} ms    丢弃 {state.discarded} 次\n\n"
                 f"{english or '未显示英文'}"
             )
+        if self.rendered_ticket == result.ticket and not self.overlay.isVisible():
+            return ""
         return english
 
     def tick(self):
@@ -294,7 +303,7 @@ class Panel(QWidget):
         identity = self.windows.currentData()
         target = foreground(identity) if self.running else None
         mode = self.mode.currentIndex()
-        self.hotkeys.attach(int(self.winId()) if target and mode == 3 else None)
+        self.hotkeys.attach(bool(target and mode == 3))
         self.start.setToolTip(
             "快捷键冲突 " + "、".join(self.hotkeys.errors) if self.hotkeys.errors else ""
         )
@@ -325,7 +334,7 @@ class Panel(QWidget):
             if not self.running:
                 status = "已停止"
             elif self.paused:
-                status = "已手动暂停 · F8 恢复"
+                status = "已手动暂停 · F8 或 Ctrl+Shift+P 恢复"
             elif not win32gui.IsWindow(identity[0]):
                 status = "目标窗口已关闭，请停止后刷新并重新选择"
             else:
@@ -354,6 +363,8 @@ class Panel(QWidget):
         if text:
             try:
                 ok = self.overlay.display(target, text)
+                if mode == 3:
+                    self.rendered_ticket = self.last_ticket
                 if mode != 3 or not ok:
                     info.append("字幕样式正常，可见性需目视" if ok else "字幕样式异常")
             except (RuntimeError, pywintypes.error, OSError) as exc:
@@ -413,7 +424,7 @@ class Panel(QWidget):
 
     def closeEvent(self, event):
         self.timer.stop()
-        self.hotkeys.attach(None)
+        self.hotkeys.close()
         self.overlay.close()
         self.worker.select(None)
         if self.listener:

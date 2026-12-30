@@ -4,38 +4,58 @@ import ctypes
 from ctypes import wintypes
 from typing import ClassVar
 
-from PySide6.QtWidgets import QComboBox, QFormLayout, QLineEdit, QSpinBox, QWidget
+from PySide6.QtCore import QAbstractNativeEventFilter
+from PySide6.QtWidgets import QApplication, QComboBox, QFormLayout, QLineEdit, QSpinBox, QWidget
 
 
-class Hotkeys:
-    bindings: ClassVar = {1: (0, 0x77, "F8"), 2: (0, 0x79, "F10"), 3: (2, 0x77, "Ctrl+F8")}
+class Hotkeys(QAbstractNativeEventFilter):
+    bindings: ClassVar = {
+        1: (0, 0x77, "F8"),
+        2: (0, 0x79, "F10"),
+        3: (2, 0x77, "Ctrl+F8"),
+        4: (6, 0x50, "Ctrl+Shift+P"),
+    }
 
-    def __init__(self):
-        self.hwnd = None
+    def __init__(self, on_command):
+        super().__init__()
+        self.enabled = False
         self.registered = set()
         self.errors = []
+        self.on_command = on_command
+        QApplication.instance().installNativeEventFilter(self)
 
-    def attach(self, hwnd):
-        if hwnd == self.hwnd:
+    def attach(self, enabled):
+        if enabled == self.enabled:
             return
         for key in self.registered:
-            ctypes.windll.user32.UnregisterHotKey(wintypes.HWND(self.hwnd), key)
+            ctypes.windll.user32.UnregisterHotKey(None, key)
         self.registered.clear()
         self.errors.clear()
-        self.hwnd = hwnd
-        if hwnd:
+        self.enabled = enabled
+        if enabled:
             for key, (mod, vk, title) in self.bindings.items():
-                if ctypes.windll.user32.RegisterHotKey(wintypes.HWND(hwnd), key, mod | 0x4000, vk):
+                if ctypes.windll.user32.RegisterHotKey(None, key, mod | 0x4000, vk):
                     self.registered.add(key)
                 else:
                     self.errors.append(title)
 
-    def command(self, message):
-        if self.hwnd:
+    def nativeEventFilter(self, event_type, message):
+        # Qt can deliver a thread message as windows_generic_MSG as well.
+        if self.enabled and bytes(event_type) in (
+            b"windows_dispatcher_MSG",
+            b"windows_generic_MSG",
+        ):
             msg = wintypes.MSG.from_address(int(message))
-            if msg.message == 0x0312 and msg.wParam in self.registered:
-                return msg.wParam
-        return None
+            if not msg.hWnd and msg.message == 0x0312 and msg.wParam in self.registered:
+                mod, vk, _ = self.bindings[msg.wParam]
+                if (msg.lParam & 0xF, (msg.lParam >> 16) & 0xFFFF) == (mod, vk):
+                    self.on_command(msg.wParam)
+                    return True, 0
+        return False, 0
+
+    def close(self):
+        self.attach(False)
+        QApplication.instance().removeNativeEventFilter(self)
 
 
 class Calibration(QWidget):

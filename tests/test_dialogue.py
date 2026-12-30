@@ -80,8 +80,8 @@ def test_old_text_does_not_flash_back_after_fade():
     flow = Pipeline(pool)
     a = sample_image()
 
-    def step(n, image):
-        return flow.step(Snapshot(session, n, timestamp=n * 0.2, image=image), n * 0.2)
+    def step(n, image, selection=session):
+        return flow.step(Snapshot(selection, n, timestamp=n * 0.2, image=image), n * 0.2)
 
     hit = Match("精确匹配", 100, Line("1", "旧句", "Old line."))
     step(1, a)
@@ -97,6 +97,19 @@ def test_old_text_does_not_flash_back_after_fade():
     assert step(14, a).result is None
     assert step(15, sample_image("另一句")).result is None
     assert flow.discarded == 1
+    # Even a long blank may have been a transient loss of the subtitle crop.
+    blank = np.zeros_like(a)
+    assert step(16, blank).result is None
+    assert step(23, blank).result is None
+    step(24, a)
+    step(25, a)
+    pool.job.set_result(Result(flow.ticket, Reading("旧句", 1), hit, 1, 1))
+    assert step(26, a).result is None
+    restarted = replace(session, generation=2)
+    step(27, a, restarted)
+    step(28, a, restarted)
+    pool.job.set_result(Result(flow.ticket, Reading("旧句", 1), hit, 1, 1))
+    assert step(29, a, restarted).result.match == hit
 
 
 def test_skip_and_disappear_and_focus():
