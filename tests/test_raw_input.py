@@ -2,6 +2,7 @@ import ctypes
 from dataclasses import replace
 
 import pytest
+import win32gui as gui
 from PySide6.QtWidgets import QApplication, QWidget
 
 from spas import raw_input
@@ -9,16 +10,22 @@ from spas.geometry import Rect, Target
 from spas.worker import Session, Worker
 
 
-def test_raw_input_registration_and_filters(monkeypatch):
+@pytest.mark.parametrize("queued", [False, True])
+def test_raw_input_registration_and_filters(monkeypatch, queued):
     qt = QApplication.instance() or QApplication([])
-    window = QWidget()
+
+    class Window(QWidget):
+        def nativeEvent(self, event_type, message):
+            if bytes(event_type) == b"windows_generic_MSG":
+                control.handle(message)
+            return super().nativeEvent(event_type, message)
+
+    window = Window()
     allowed = False
     accepted = []
     events = []
     control = raw_input.AdvanceInput(window, lambda: allowed, accepted.append)
     frame = raw_input.Packet()
-    msg = raw_input.wt.MSG()
-    msg.message = raw_input.WM_INPUT
 
     def read(_, __, destination, length, header_size):
         assert header_size == ctypes.sizeof(raw_input.Header)
@@ -33,16 +40,17 @@ def test_raw_input_registration_and_filters(monkeypatch):
             frame.payload.keyboard.flags = flags
         else:
             frame.payload.mouse.button_flags = flags
-        assert control.nativeEventFilter(b"windows_generic_MSG", ctypes.addressof(msg)) == (
-            False,
-            0,
-        )
+        if queued:
+            gui.PostMessage(hwnd, raw_input.WM_INPUT, 1, 0)
+            qt.processEvents()
+        else:
+            gui.SendMessage(hwnd, raw_input.WM_INPUT, 1, 0)
 
     monkeypatch.setattr(raw_input, "get_data", read)
     try:
         control.attach(True)
         assert control.enabled and control.error is None
-        msg.hWnd = control.hwnd
+        hwnd = control.hwnd
         send(1, 0x20, 0)  # window isn't eligible yet
         assert not events
         allowed = True

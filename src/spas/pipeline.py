@@ -113,6 +113,8 @@ class Pipeline:
         self.frame = None
         self.region = None
         self.changed_at = self.detected_at = self.input_at = None
+        self.outline_at = None
+        self.stable_job_generation = None
         self.confirmed_at = None
         self.confirmations = 0
         self.speculated_generation = None
@@ -150,9 +152,14 @@ class Pipeline:
             if self.region is None:
                 self.update("未检测到居中对白")
             elif previous != self.gate.generation:
-                if self.changed_at is None:
-                    self.changed_at = snap.captured_at or snap.timestamp
+                self.outline_at = snap.captured_at or snap.timestamp
+                if self.changed_at is None or self.stable_job_generation == previous:
+                    # A prior generation already supplied a stable candidate.
+                    # A new outline starts a fresh latency measurement even after a miss.
+                    self.changed_at = self.outline_at
                     self.detected_at = perf_counter()
+                    self.input_at = snap.input_at
+                elif snap.input_at is not None:
                     self.input_at = snap.input_at
                 self.update("等待文字稳定")
             elif (
@@ -267,6 +274,7 @@ class Pipeline:
             read_ms=snap.read_ms,
             attempt=self.gate.attempts + 1 + int(after_speculation),
             speculative=early,
+            outline_at=self.outline_at,
         )
         self.ticket = Ticket(
             self.session, self.gate.generation, snap.sequence, snap.timestamp, timing
@@ -278,6 +286,10 @@ class Pipeline:
         self.confirmations = 0
         if early:
             self.speculated_generation = self.gate.generation
+            if self.latency is not None:
+                self.latency.submitted_early()
+        else:
+            self.stable_job_generation = self.gate.generation
         self.gate.sent()
         self.update("识别中 · 等待后续画面确认" if early else "识别中")
         self.job = self.pool.submit(

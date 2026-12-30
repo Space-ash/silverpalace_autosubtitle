@@ -40,6 +40,7 @@ class Timing:
     ocr_ms: float = 0
     match_ms: float = 0
     cold: bool = False
+    outline_at: float | None = None
 
     def stages(self, end):
         outcome = "上屏" if self.presented_at is not None else "丢弃"
@@ -48,6 +49,8 @@ class Timing:
             (f"按键至{outcome}", self.input_at, end),
             ("采样至检测", self.changed_at, self.detected_at),
             ("变化至候选", self.changed_at, self.candidate_at),
+            ("首次变化至末次变化", self.changed_at, self.outline_at),
+            ("末次变化至候选", self.outline_at, self.candidate_at),
             ("候选至提交", self.candidate_at, self.submitted_at),
             ("OCR 排队", self.submitted_at, self.started_at),
             ("候选至确认", self.candidate_at, self.confirmed_at),
@@ -76,6 +79,16 @@ class Latency:
         self.lock = Lock()
         self.samples = defaultdict(lambda: deque(maxlen=256))
         self.last = None
+        self.advances = 0
+        self.early_submissions = 0
+
+    def advance(self):
+        with self.lock:
+            self.advances += 1
+
+    def submitted_early(self):
+        with self.lock:
+            self.early_submissions += 1
 
     def record(self, kind, timing, end, key):
         stages = timing.stages(end)
@@ -84,8 +97,7 @@ class Latency:
             self.samples[kind].append(stages)
             if timing.presented_at is not None:
                 self.last = stages
-                if kind != "cold":
-                    self.samples["shown"].append(stages)
+                self.samples["shown"].append(stages)
 
     def warmup(self, milliseconds):
         trace.debug("warmup ms=%.1f", milliseconds)
@@ -96,7 +108,8 @@ class Latency:
         with self.lock:
             samples = {kind: tuple(values) for kind, values in self.samples.items()}
             last = self.last
-        lines = ["最近一次上屏"]
+            advances, early = self.advances, self.early_submissions
+        lines = [f"推进输入 {advances} 次  ·  提前 OCR 提交 {early} 次", "", "最近一次上屏"]
         if last:
             lines.append("  ·  ".join(f"{name} {ms:.0f} ms" for name, ms in last.items()))
         else:

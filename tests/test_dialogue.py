@@ -191,6 +191,27 @@ def test_speculation_confirms_future_frames_and_discards_a_skipped_line():
     assert not step(6, 1.24, None, None).result
 
 
+def test_latency_restarts_after_a_stable_unmatched_line_without_a_blank_frame():
+    screen = Rect(0, 0, 2560, 1440)
+    session = Session(Target(10, 20, screen, screen, screen, "fixture", 96), 2, 1)
+    pool = Delayed()
+    flow = Pipeline(pool)
+    first, second = sample_image(), sample_image("我们明天再见")
+
+    def step(n, at, image, input_at=None):
+        return flow.step(Snapshot(session, n, timestamp=at, image=image, input_at=input_at), at)
+
+    step(1, 1.0, first, 0.9)
+    step(2, 1.2, first, 0.9)
+    pool.job.set_result(Result(flow.ticket, Reading("未命中", 1), Match("无候选"), 1, 1))
+    assert step(3, 1.3, first).result.match.line is None
+    step(4, 9.0, second, 8.9)
+    step(5, 9.2, second, 8.9)
+    assert flow.ticket.timing.changed_at == 9.0
+    assert flow.ticket.timing.outline_at == 9.0
+    assert flow.ticket.timing.input_at == 8.9
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_speculative_fuzzy_hit_falls_back_and_off_keeps_legacy_wait(enabled):
     screen = Rect(0, 0, 2560, 1440)

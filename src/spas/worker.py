@@ -74,7 +74,7 @@ class Worker(Thread):
     def advance(self, session, now):
         with self.cv:
             if self.done or not session or session != self.latest.session:
-                return
+                return False
             self.input_at = now
             new_burst = session.low_latency and now >= self.burst_until + BURST_GAP
             if new_burst:
@@ -84,6 +84,7 @@ class Worker(Thread):
         trace.debug(
             "advance_input session=%d at=%.6f new_burst=%s", session.generation, now, new_burst
         )
+        return True
 
     def publish(self, snap):
         with self.cv:

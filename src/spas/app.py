@@ -256,8 +256,16 @@ class Panel(QWidget):
         )
 
     def advance(self, received_at):
-        if self.advance_eligible():
-            self.worker.advance(self.worker.latest.session, received_at)
+        if self.advance_eligible() and self.worker.advance(self.worker.latest.session, received_at):
+            self.latency.advance()
+
+    def nativeEvent(self, event_type, message):
+        advance_input = getattr(self, "advance_input", None)
+        if advance_input is not None and bytes(event_type) == b"windows_generic_MSG":
+            # Qt may bypass the application-wide filter for WM_INPUT. The target
+            # window still receives it before default processing and cleanup.
+            advance_input.handle(message)
+        return super().nativeEvent(event_type, message)
 
     def populate(self):
         old = self.windows.currentData()
@@ -372,10 +380,13 @@ class Panel(QWidget):
             painted_at=self.overlay.painted_at,
             presented_at=self.overlay.presented_at,
         )
-        kind = "retry" if timing.attempt > 1 else "speculative" if timing.speculative else "normal"
-        self.latency.record(kind, timing, timing.presented_at, result.ticket.trace_id)
         if timing.cold:
-            self.latency.record("cold", timing, timing.presented_at, result.ticket.trace_id)
+            kind = "cold"
+        else:
+            kind = (
+                "retry" if timing.attempt > 1 else "speculative" if timing.speculative else "normal"
+            )
+        self.latency.record(kind, timing, timing.presented_at, result.ticket.trace_id)
 
     def tick(self):
         self.check_ocr()
@@ -465,6 +476,8 @@ class Panel(QWidget):
                     info.append("热键冲突 " + "、".join(self.hotkeys.errors))
                 if self.advance_input.error is not None:
                     info.append(f"推进输入不可用 · Win32 {self.advance_input.error}")
+                elif self.advance_input.read_error is not None:
+                    info.append(f"推进输入读取失败 · Win32 {self.advance_input.read_error}")
             elif mode != 1:
                 ok = self.overlay.display(target, test_sentence(int(now - self.since)))
                 info.append("字幕样式正常，可见性需目视" if ok else "字幕样式异常")
