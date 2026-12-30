@@ -15,7 +15,7 @@ def test_async_warmup_preserves_latest_frame_and_notifies_after_confirmation(mon
     warming, release, submitted, notification = Event(), Event(), Event(), Event()
     image = sample_image()
     rect = Rect(0, 0, 2560, 1440)
-    session = Session(Target(1, 2, rect, rect, rect, "test", 96), 2, 1, True)
+    session = Session(Target(1, 2, rect, rect, rect, "test", 96), 2, 1)
     worker = Worker()
     latency = Latency()
     worker.select(session)
@@ -39,7 +39,7 @@ def test_async_warmup_preserves_latest_frame_and_notifies_after_confirmation(mon
 
     monkeypatch.setattr(pipeline, "warmup", warmup)
     monkeypatch.setattr(pipeline, "evaluate", evaluate)
-    listener = Listener(worker, latency=latency, low_latency=True, notify=notify)
+    listener = Listener(worker, latency=latency, notify=notify)
     listener.start()
     try:
         assert warming.wait(2)

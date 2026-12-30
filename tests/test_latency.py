@@ -11,7 +11,6 @@ def test_monotonic_stages_and_percentiles():
         detected_at=1.11,
         candidate_at=1.3,
         submitted_at=1.312,
-        input_at=1.0,
         read_ms=17,
         started_at=1.32,
         recognized_at=1.52,
@@ -25,7 +24,6 @@ def test_monotonic_stages_and_percentiles():
         outline_at=1.15,
     )
     stages = timing.stages(1.545)
-    assert stages["按键至上屏"] == pytest.approx(545)
     assert stages["变化至上屏"] == pytest.approx(445)
     assert stages["变化至候选"] == pytest.approx(200)
     assert stages["首次变化至末次变化"] == pytest.approx(50)
@@ -33,16 +31,14 @@ def test_monotonic_stages_and_percentiles():
     assert stages["OCR 排队"] == pytest.approx(8)
     assert stages["确认/OCR 至 UI"] == pytest.approx(11)
     assert stages["绘制至提交完成"] == pytest.approx(5)
-    discarded = replace(timing, input_at=None, presented_at=None, received_at=None)
-    assert "按键至丢弃" not in discarded.stages(1.55)
+    discarded = replace(timing, presented_at=None, received_at=None)
     assert "变化至丢弃" in discarded.stages(1.55)
     assert percentiles(range(1, 21)) == (10.5, 19)
     latency = Latency()
-    latency.advance()
     latency.submitted_early("visual")
     latency.record("normal", timing, timing.presented_at, "test")
-    assert "按键至上屏  545 / 545  (1)" in latency.report()
-    assert "推进输入 1 次  ·  提前 OCR 提交 1 次（按键 0 / 画面 1）" in latency.report()
+    assert "变化至上屏  445 / 445  (1)" in latency.report()
+    assert "画面提前 OCR 提交 1 次" in latency.report()
 
 
 def test_cold_counts_toward_all_shown_without_entering_normal_distribution():

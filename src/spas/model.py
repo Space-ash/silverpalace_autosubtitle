@@ -11,12 +11,24 @@ def normalize(text):
 
 
 @dataclass(frozen=True)
+class Position:
+    task: str
+    scene: str
+    path: str
+
+    @property
+    def scene_key(self):
+        return self.task, self.scene
+
+
+@dataclass(frozen=True)
 class Line:
     id: str
     zh: str
     en: str
     speaker: str = ""
     scene: str = ""
+    position: Position | None = None
 
 
 @dataclass(frozen=True)

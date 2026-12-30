@@ -15,8 +15,8 @@ from .geometry import Target
 
 BASE_INTERVAL = 0.1
 BURST_INTERVAL = 1 / 40
-BURST_SECONDS = 0.5
-BURST_GAP = 0.1
+BURST_SECONDS = 0.16
+BURST_GAP = 0.5
 trace = logging.getLogger("spas.subtitle.capture")
 
 
@@ -25,7 +25,6 @@ class Session:
     target: Target
     backend: int
     generation: int
-    low_latency: bool = False
 
 
 @dataclass(frozen=True)
@@ -37,10 +36,10 @@ class Snapshot:
     read_ms: float = 0
     status: str = "未采集"
     image: np.ndarray | None = None
-    input_at: float | None = None
     boosted: bool = False
     captured_at: float | None = None
     interval_ms: float | None = None
+    stream: int = 0
 
 
 def diagnose(exc):
@@ -58,32 +57,31 @@ class Worker(Thread):
         self.frame_ready = Event()
         self.latest = Snapshot()
         self.done = False
-        self.input_at = None
         self.burst_until = 0
         self.burst = 0
+        self.stream_id = 0
 
     def select(self, session):
         with self.cv:
             if self.latest.session != session:
                 self.latest = Snapshot(session, status="启动采集" if session else "未采集")
-                self.input_at = None
                 self.burst_until = 0
                 self.frame_ready.set()
                 self.cv.notify()
 
-    def advance(self, session, now):
+    def visual_burst(self, session, now):
         with self.cv:
-            if self.done or not session or session != self.latest.session:
+            if (
+                self.done
+                or not session
+                or session != self.latest.session
+                or now < self.burst_until + BURST_GAP
+            ):
                 return False
-            self.input_at = now
-            new_burst = session.low_latency and now >= self.burst_until + BURST_GAP
-            if new_burst:
-                self.burst_until = now + BURST_SECONDS
-                self.burst += 1
-                self.cv.notify()
-        trace.debug(
-            "advance_input session=%d at=%.6f new_burst=%s", session.generation, now, new_burst
-        )
+            self.burst_until = now + BURST_SECONDS
+            self.burst += 1
+            self.cv.notify()
+        trace.debug("visual_burst session=%d at=%.6f", session.generation, now)
         return True
 
     def publish(self, snap):
@@ -115,6 +113,7 @@ class Worker(Thread):
                 with self.cv:
                     if self.latest.session == session:
                         self.latest = Snapshot(session, status="窗口变化，等待恢复")
+                        self.burst_until = 0
                         self.frame_ready.set()
                         self.cv.wait(timeout=0.1)
         finally:
@@ -130,15 +129,13 @@ class Worker(Thread):
             with self.cv:
                 burst = self.burst
                 boosted = start < self.burst_until
-                input_at = self.input_at
-            if input_at is not None and start - input_at > BURST_SECONDS:
-                input_at = None
             wait = BURST_INTERVAL if boosted else BASE_INTERVAL
             try:
                 if foreground((target.hwnd, target.pid)) != target:
                     break
                 if camera is None:
                     camera = open_backend(session.backend, target)
+                    self.stream_id += 1
                     last_frame = perf_counter()
                 before = perf_counter()
                 image = camera.read()
@@ -162,14 +159,12 @@ class Worker(Thread):
                             read_ms=(now - before) * 1000,
                             status=status,
                             image=image,
-                            input_at=input_at
-                            if input_at is not None and input_at <= captured_at
-                            else None,
                             boosted=boosted,
                             captured_at=captured_at,
                             interval_ms=(captured_at - old.captured_at) * 1000
                             if old.captured_at is not None
                             else None,
+                            stream=self.stream_id,
                         )
                     )
                 elif now - last_frame > 2:

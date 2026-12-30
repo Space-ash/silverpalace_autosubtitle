@@ -112,7 +112,7 @@ class Pipeline:
         self.gate = Gate()
         self.frame = None
         self.region = None
-        self.changed_at = self.detected_at = self.input_at = None
+        self.changed_at = self.detected_at = None
         self.outline_at = None
         self.stable_job_generation = None
         self.confirmed_at = None
@@ -158,9 +158,6 @@ class Pipeline:
                     # A new outline starts a fresh latency measurement even after a miss.
                     self.changed_at = self.outline_at
                     self.detected_at = perf_counter()
-                    self.input_at = snap.input_at
-                elif snap.input_at is not None:
-                    self.input_at = snap.input_at
                 self.update("等待文字稳定")
             elif (
                 self.job is not None
@@ -170,9 +167,8 @@ class Pipeline:
                 and snap.timestamp > self.ticket.timestamp
             ):
                 self.confirmations += 1
-                required_frames = 2 if self.ticket.timing.early_source == "input" else 1
                 if not self.ticket.timing.speculative or (
-                    self.confirmations >= required_frames
+                    self.confirmations >= 1
                     and snap.timestamp >= self.gate.stable_since + STABLE_SECONDS
                 ):
                     self.confirmed_at = perf_counter()
@@ -191,7 +187,7 @@ class Pipeline:
         elif now - self.absence_since >= 2:
             self.context = None
         if self.gate.reference is None:
-            self.changed_at = self.detected_at = self.input_at = None
+            self.changed_at = self.detected_at = None
         if self.job is not None and self.job.done():
             current = (
                 self.ticket.session == self.session
@@ -238,7 +234,7 @@ class Pipeline:
                     )
                     self.context = hit.scene
                     self.misses = 0
-                    self.changed_at = self.detected_at = self.input_at = None
+                    self.changed_at = self.detected_at = None
                 else:
                     self.record_discard(timing, "unmatched")
                     self.misses += 1
@@ -248,17 +244,15 @@ class Pipeline:
                         self.gate.retry(now)
                 self.update(hit.reason if hit else "已识别", result)
         early_source = None
-        if self.session and self.session.low_latency:
+        if self.session:
             ready = self.gate.ready(snap.timestamp)
             if (
                 not ready
                 and not self.gate.attempts
                 and self.speculated_generation != self.gate.generation
+                and self.gate.observations >= 2
             ):
-                if self.gate.reference is not None and snap.boosted and snap.input_at is not None:
-                    early_source = "input"
-                elif self.gate.observations >= 2:
-                    early_source = "visual"
+                early_source = "visual"
         if (ready or early_source) and can_submit and self.job is None:
             self.submit(snap, early_source)
         return self.state
@@ -271,7 +265,6 @@ class Pipeline:
             detected_at=self.detected_at if self.detected_at is not None else perf_counter(),
             candidate_at=snap.timestamp,
             submitted_at=perf_counter(),
-            input_at=self.input_at,
             read_ms=snap.read_ms,
             attempt=self.gate.attempts + 1 + int(after_speculation),
             early_source=early_source,
@@ -313,12 +306,11 @@ class Pipeline:
 
 
 class Listener(Thread):
-    def __init__(self, worker, resolve=None, latency=None, *, low_latency=False, notify=None):
+    def __init__(self, worker, resolve=None, latency=None, *, notify=None):
         super().__init__(name="dialogue")
         self.worker = worker
         self.resolve = resolve
         self.latency = latency
-        self.low_latency = low_latency
         self.notify = notify
         self.stop_event = Event()
         self.latest = State()
@@ -336,19 +328,14 @@ class Listener(Thread):
     def run(self):
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="ocr") as pool:
             wakeup = self.worker.frame_ready
-            flow = Pipeline(
-                pool, self.resolve, self.latency, wakeup.set if self.low_latency else None
-            )
-            warming = pool.submit(self.warm_model) if self.low_latency else None
-            if warming is not None:
-                warming.add_done_callback(lambda _: wakeup.set())
+            flow = Pipeline(pool, self.resolve, self.latency, wakeup.set)
+            warming = pool.submit(self.warm_model)
+            warming.add_done_callback(lambda _: wakeup.set())
             last_notice = None
             while not self.stop_event.is_set():
                 wakeup.clear()
                 snap = self.worker.latest
-                state = flow.step(
-                    snap, perf_counter(), can_submit=warming is None or warming.done()
-                )
+                state = flow.step(snap, perf_counter(), can_submit=warming.done())
                 if self.worker.latest is snap:
                     self.latest = replace(state, observed_at=snap.timestamp)
                 elif not state.result and self.worker.latest.session == state.session:
@@ -359,10 +346,7 @@ class Listener(Thread):
                     if last_notice != notice:
                         last_notice = notice
                         self.notify()
-                if self.low_latency:
-                    wakeup.wait(0.25)
-                else:
-                    self.stop_event.wait(0.025 if snap.session else 0.1)
+                wakeup.wait(0.25)
             if flow.job is not None:
                 wait((flow.job,))
                 flow.step(Snapshot(), perf_counter(), can_submit=False)

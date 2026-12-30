@@ -15,12 +15,11 @@ CATEGORIES = (
     ("normal", "常规识别"),
     ("retry", "重试上屏"),
     ("discard", "丢弃"),
-    ("speculative", "按键提前 OCR 上屏"),
     ("visual", "画面提前 OCR 上屏"),
     ("candidate", "剧情候选快速命中"),
     ("warmup", "后台预热"),
 )
-EarlySource = Literal["input", "visual"]
+EarlySource = Literal["visual"]
 
 
 @dataclass(frozen=True)
@@ -29,7 +28,6 @@ class Timing:
     detected_at: float
     candidate_at: float
     submitted_at: float
-    input_at: float | None = None
     read_ms: float = 0
     attempt: int = 1
     early_source: EarlySource | None = None
@@ -53,7 +51,6 @@ class Timing:
         outcome = "上屏" if self.presented_at is not None else "丢弃"
         stages = {f"变化至{outcome}": (end - self.changed_at) * 1000, "读取": self.read_ms}
         for name, start, finish in (
-            (f"按键至{outcome}", self.input_at, end),
             ("采样至检测", self.changed_at, self.detected_at),
             ("变化至候选", self.changed_at, self.candidate_at),
             ("首次变化至末次变化", self.changed_at, self.outline_at),
@@ -86,12 +83,7 @@ class Latency:
         self.lock = Lock()
         self.samples = defaultdict(lambda: deque(maxlen=256))
         self.last = None
-        self.advances = 0
         self.early_submissions = defaultdict(int)
-
-    def advance(self):
-        with self.lock:
-            self.advances += 1
 
     def submitted_early(self, source: EarlySource):
         with self.lock:
@@ -111,19 +103,13 @@ class Latency:
         with self.lock:
             self.samples["warmup"].append({"模型预热": milliseconds})
 
-    def report(self, input_samples=0):
+    def report(self):
         with self.lock:
             samples = {kind: tuple(values) for kind, values in self.samples.items()}
             last = self.last
-            advances = self.advances
-            keys = self.early_submissions["input"]
             visual = self.early_submissions["visual"]
         lines = [
-            (
-                f"推进输入 {advances} 次  ·  提前 OCR 提交 {keys + visual} 次"
-                f"（按键 {keys} / 画面 {visual}）"
-            ),
-            f"输入采样 {input_samples} 次",
+            f"画面提前 OCR 提交 {visual} 次",
             "",
             "最近一次上屏",
         ]

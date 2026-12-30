@@ -17,7 +17,6 @@ from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
-    QCheckBox,
     QComboBox,
     QFileDialog,
     QHBoxLayout,
@@ -29,7 +28,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .advance_input import AdvanceInput
 from .capture import BACKENDS
 from .controls import Calibration, Hotkeys
 from .database import Library, build, default_path
@@ -100,7 +98,6 @@ class Panel(QWidget):
         self.last_measured_ticket = None
         self.latency_refresh_at = 0
         self.hotkeys = Hotkeys(self.handle_hotkey)
-        self.advance_input = AdvanceInput(self, self.advance_eligible, self.advance)
         self.paused = self.hidden_text = False
         self.import_job = self.cleanup = None
         self.last_ticket = None
@@ -124,18 +121,12 @@ class Panel(QWidget):
         self.backend = QComboBox()
         self.backend.addItems(BACKENDS)
         self.backend.setEnabled(False)
-        self.accelerate = QCheckBox("按键加速识别")
-        self.accelerate.setChecked(True)
-        self.accelerate.setToolTip(
-            "空格、F 和左键短时加快采集。中文字幕轮廓连续出现也可提前识别。停止监听后可切换对照。"
-        )
         self.mode.currentIndexChanged.connect(self.mode_changed)
         self.start = QPushButton("开始测试")
         self.mode.setCurrentIndex(3)
         self.start.setObjectName("start")
         self.start.clicked.connect(self.toggle)
         row(layout, self.mode, self.backend, self.start)
-        layout.addWidget(self.accelerate)
         self.state = label("尚未开始", "gold")
         layout.addWidget(self.state)
         self.stats = label(
@@ -188,7 +179,6 @@ class Panel(QWidget):
     def mode_changed(self, index):
         self.backend.setEnabled(index != 0)
         self.start.setText("开始监听" if index == 3 else "开始测试")
-        self.accelerate.setEnabled(index == 3)
 
     def database_status(self):
         if not default_path().exists():
@@ -243,22 +233,6 @@ class Panel(QWidget):
             self.target = None
         self.tick()
 
-    def advance_eligible(self):
-        if not self.running or self.paused or self.listener is None:
-            return False
-        session = self.worker.latest.session
-        state = self.listener.latest
-        return (
-            session is not None
-            and state.session == session
-            and state.has_dialogue
-            and win32gui.GetForegroundWindow() == session.target.hwnd
-        )
-
-    def advance(self, received_at):
-        if self.advance_eligible() and self.worker.advance(self.worker.latest.session, received_at):
-            self.latency.advance()
-
     def populate(self):
         old = self.windows.currentData()
         self.windows.clear()
@@ -286,7 +260,6 @@ class Panel(QWidget):
         self.backend.setEnabled(not self.running and self.mode.currentIndex() != 0)
         self.paused = self.hidden_text = False
         live = self.mode.currentIndex() == 3
-        self.accelerate.setEnabled(not self.running and live)
         self.start.setText(
             ("停止监听" if self.running else "开始监听")
             if live
@@ -297,18 +270,15 @@ class Panel(QWidget):
             self.stats.setText("等待测试结果")
             if live:
                 self.latency = Latency()
-                self.advance_input.samples = 0
                 self.last_measured_ticket = None
                 self.debug.setPlainText("等待中文对白…")
                 self.tabs.setCurrentIndex(0)
                 gender = ("", "M", "F")[self.calibration.gender.currentIndex()]
-                accelerated = self.accelerate.isChecked()
                 self.listener = Listener(
                     self.worker,
                     Resolver(player=self.calibration.player.text().strip(), gender=gender),
                     self.latency,
-                    low_latency=accelerated,
-                    notify=self.subtitle_ready.emit if accelerated else None,
+                    notify=self.subtitle_ready.emit,
                 )
                 self.listener.start()
         elif self.listener:
@@ -356,11 +326,11 @@ class Panel(QWidget):
         if self.tabs.currentWidget() is self.latency_view:
             self.latency_refresh_at = perf_counter()
             scroll = self.latency_view.verticalScrollBar().value()
-            self.latency_view.setPlainText(self.latency.report(self.advance_input.samples))
+            self.latency_view.setPlainText(self.latency.report())
             self.latency_view.verticalScrollBar().setValue(scroll)
 
     def refresh_subtitle(self):
-        if self.running and self.listener is not None and self.accelerate.isChecked():
+        if self.running and self.listener is not None:
             self.tick()
 
     def record_display(self, result, received_at):
@@ -377,8 +347,6 @@ class Panel(QWidget):
             kind = "cold"
         elif timing.attempt > 1:
             kind = "retry"
-        elif timing.early_source == "input":
-            kind = "speculative"
         elif timing.early_source == "visual":
             kind = "visual"
         else:
@@ -400,7 +368,6 @@ class Panel(QWidget):
         if self.paused:
             target = None
         if target != self.target:
-            self.advance_input.attach(False)
             reason = "target_change"
             if not target:
                 reason = (
@@ -424,7 +391,6 @@ class Panel(QWidget):
                     capture_target,
                     self.backend.currentIndex(),
                     self.generation,
-                    mode == 3 and self.accelerate.isChecked(),
                 )
                 if target and mode
                 else None
@@ -453,7 +419,6 @@ class Panel(QWidget):
         state = self.listener.latest if mode == 3 else None
         received_at = perf_counter()
         snap = self.worker.latest
-        self.advance_input.attach(self.advance_eligible())
         try:
             if state is not None:
                 text = self.dialogue(snap, state, info)
@@ -482,7 +447,7 @@ class Panel(QWidget):
             cadence = (
                 f"  ·  帧间隔 {snap.interval_ms:.0f} ms" if snap.interval_ms is not None else ""
             )
-            boost = "  ·  按键加速中" if snap.boosted else ""
+            boost = "  ·  画面采样加密" if snap.boosted else ""
             info.append(
                 f"{snap.status}  ·  {snap.sequence} 帧 / {snap.changed} 次变化  ·  "
                 f"读取 {snap.read_ms:.2f} ms{cadence}{boost}"
@@ -535,7 +500,6 @@ class Panel(QWidget):
     def closeEvent(self, event):
         self.timer.stop()
         self.hotkeys.close()
-        self.advance_input.attach(False)
         self.overlay.close()
         self.worker.select(None)
         if self.listener:

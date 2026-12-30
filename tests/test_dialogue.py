@@ -137,9 +137,9 @@ def test_skip_and_disappear_and_focus():
     assert flow.discarded == 2
 
 
-def test_input_without_visual_change_keeps_current_english():
+def test_unchanged_visual_frames_keep_current_english():
     screen = Rect(0, 0, 2560, 1440)
-    session = Session(Target(10, 20, screen, screen, screen, "fixture", 96), 2, 1, True)
+    session = Session(Target(10, 20, screen, screen, screen, "fixture", 96), 2, 1)
     pool = Delayed()
     flow = Pipeline(pool)
     a = sample_image()
@@ -152,43 +152,11 @@ def test_input_without_visual_change_keeps_current_english():
     for n in range(4, 10):
         timestamp = 1.3 + (n - 3) * 0.03
         state = flow.step(
-            Snapshot(session, n, timestamp=timestamp, image=a, input_at=1.31, boosted=True),
+            Snapshot(session, n, timestamp=timestamp, image=a),
             timestamp,
         )
         assert state.result.ticket == ticket
         assert flow.job is None
-
-
-def test_speculation_confirms_future_frames_and_discards_a_skipped_line():
-    screen = Rect(0, 0, 2560, 1440)
-    session = Session(Target(10, 20, screen, screen, screen, "fixture", 96), 2, 1, True)
-    pool = Delayed()
-    flow = Pipeline(pool)
-    a, b = sample_image(), sample_image("我们明天再见")
-    hit = Match("精确匹配", 100, Line("1", "新句", "Next line."))
-
-    def step(n, when, image, selection=session):
-        return flow.step(
-            Snapshot(selection, n, timestamp=when, image=image, input_at=1.0, boosted=True),
-            when,
-        )
-
-    assert not step(1, 1.01, a).result
-    first = flow.ticket
-    assert first.timing.speculative
-    assert not step(2, 1.05, b).result
-    assert pool.job is flow.job and flow.ticket == first
-    pool.job.set_result(Result(first, Reading("旧句", 1), hit, 1, 1))
-    # The completion itself wakes the pipeline, even without a new capture.
-    assert not step(2, 1.05, b).result and flow.discarded == 1
-    second = flow.ticket
-    assert second.generation > first.generation and second.timing.speculative
-    pool.job.set_result(Result(second, Reading("新句", 1), hit, 1, 1))
-    assert not step(2, 1.05, b).result
-    assert not step(3, 1.09, b).result
-    assert not step(4, 1.15, b).result
-    assert step(5, 1.21, b).result.ticket == second
-    assert not step(6, 1.24, None, None).result
 
 
 def test_latency_restarts_after_a_stable_unmatched_line_without_a_blank_frame():
@@ -198,23 +166,22 @@ def test_latency_restarts_after_a_stable_unmatched_line_without_a_blank_frame():
     flow = Pipeline(pool)
     first, second = sample_image(), sample_image("我们明天再见")
 
-    def step(n, at, image, input_at=None):
-        return flow.step(Snapshot(session, n, timestamp=at, image=image, input_at=input_at), at)
+    def step(n, at, image):
+        return flow.step(Snapshot(session, n, timestamp=at, image=image), at)
 
-    step(1, 1.0, first, 0.9)
-    step(2, 1.2, first, 0.9)
+    step(1, 1.0, first)
+    step(2, 1.2, first)
     pool.job.set_result(Result(flow.ticket, Reading("未命中", 1), Match("无候选"), 1, 1))
     assert step(3, 1.3, first).result.match.line is None
-    step(4, 9.0, second, 8.9)
-    step(5, 9.2, second, 8.9)
+    step(4, 9.0, second)
+    step(5, 9.2, second)
     assert flow.ticket.timing.changed_at == 9.0
     assert flow.ticket.timing.outline_at == 9.0
-    assert flow.ticket.timing.input_at == 8.9
 
 
 def test_visual_early_ocr_confirms_latest_outline_without_input():
     screen = Rect(0, 0, 2560, 1440)
-    session = Session(Target(10, 20, screen, screen, screen, "fixture", 96), 2, 1, True)
+    session = Session(Target(10, 20, screen, screen, screen, "fixture", 96), 2, 1)
     pool = Delayed()
     flow = Pipeline(pool)
     partial, complete = sample_image("我们明天"), sample_image("我们明天再见")
@@ -238,7 +205,7 @@ def test_visual_early_ocr_confirms_latest_outline_without_input():
 
 def test_visual_early_ocr_never_shows_after_another_outline_change():
     screen = Rect(0, 0, 2560, 1440)
-    session = Session(Target(10, 20, screen, screen, screen, "fixture", 96), 2, 1, True)
+    session = Session(Target(10, 20, screen, screen, screen, "fixture", 96), 2, 1)
     pool = Delayed()
     flow = Pipeline(pool)
     a, b = sample_image(), sample_image("我们明天再见")
@@ -259,31 +226,26 @@ def test_visual_early_ocr_never_shows_after_another_outline_change():
     assert flow.ticket.generation != ticket.generation
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_speculative_fuzzy_hit_falls_back_and_off_keeps_legacy_wait(enabled):
+def test_visual_early_ocr_fuzzy_hit_falls_back_to_stable_ocr():
     screen = Rect(0, 0, 2560, 1440)
     target = Target(10, 20, screen, screen, screen, "fixture", 96)
     image = sample_image()
     hit = Match("模糊匹配", 93, Line("1", "新句", "Next line."))
-    session = Session(target, 2, 1, enabled)
+    session = Session(target, 2, 1)
     pool = Delayed()
     flow = Pipeline(pool)
 
     def step(n, when):
-        return flow.step(
-            Snapshot(session, n, timestamp=when, image=image, input_at=1.0, boosted=True),
-            when,
-        )
+        return flow.step(Snapshot(session, n, timestamp=when, image=image), when)
 
-    assert not step(1, 1.01).result
-    assert (flow.ticket is not None) == enabled
-    if enabled:
-        early = flow.ticket
-        pool.job.set_result(Result(early, Reading("新句", 1), hit, 1, 1))
+    assert not step(1, 1.01).result and flow.ticket is None
     assert not step(2, 1.08).result
+    early = flow.ticket
+    assert early.timing.speculative
+    pool.job.set_result(Result(early, Reading("新句", 1), hit, 1, 1))
     assert not step(3, 1.18).result
     current = flow.ticket
     assert current.sequence == 3 and not current.timing.speculative
-    assert current.timing.attempt == (2 if enabled else 1)
+    assert current.timing.attempt == 2
     pool.job.set_result(Result(current, Reading("新句", 1), hit, 1, 1))
     assert step(4, 1.21).result.ticket == current
