@@ -12,7 +12,16 @@ from .matcher import lookup
 def engine():
     from rapidocr_onnxruntime import RapidOCR
 
-    return RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1, use_cls=False)
+    # Input is a cropped subtitle line. Scaling its short side to 736 would
+    # expand a 1440p dialogue strip to several thousand pixels in width.
+    return RapidOCR(
+        intra_op_num_threads=2,
+        inter_op_num_threads=1,
+        use_cls=False,
+        det_limit_type="max",
+        det_limit_side_len=1280,
+        width_height_ratio=-1,
+    )
 
 
 def recognize(image):
