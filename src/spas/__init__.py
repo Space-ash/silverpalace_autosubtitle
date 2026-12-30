@@ -1,0 +1,1 @@
+"""SilverPalace AutoSubtitle."""
