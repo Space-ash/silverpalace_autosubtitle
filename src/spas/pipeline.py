@@ -71,6 +71,7 @@ class Pipeline:
         self.context = None
         self.retired = None
         self.held = None
+        self.repeat_after = 0
         self.absence_since = None
         self.misses = 0
         self.state = State(
@@ -111,12 +112,14 @@ class Pipeline:
             and previous_result.match.line
             and not self.state.result
         ):
-            self.retired = (previous_result.match.line.id, now + 0.9)
+            self.retired = previous_result.match.line
         if self.held:
             if self.held.ticket.generation != self.gate.generation:
                 self.held = None
                 self.discarded += 1
-            elif now >= self.retired[1] and snap.timestamp >= self.retired[1]:
+            elif snap.timestamp >= self.repeat_after:
+                self.context = self.held.match.scene
+                self.misses = 0
                 self.update(self.held.match.reason, self.held)
                 self.held = None
         if self.job is not None and self.job.done():
@@ -143,8 +146,13 @@ class Pipeline:
                 result = job.result()
                 hit = result.match
                 if hit and hit.line:
-                    if self.retired and hit.line.id == self.retired[0] and now < self.retired[1]:
+                    if self.retired and (
+                        hit.line.id == self.retired.id or hit.line.en == self.retired.en
+                    ):
+                        # Start the wait at the new observation, not at the old
+                        # subtitle's removal. A late fade can also resemble it.
                         self.held = result
+                        self.repeat_after = snap.timestamp + 1.1
                         self.update("复核刚撤下的字幕")
                         return self.state
                     self.context = hit.scene

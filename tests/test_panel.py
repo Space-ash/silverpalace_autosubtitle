@@ -1,3 +1,5 @@
+from ctypes import addressof
+from ctypes.wintypes import MSG
 from types import SimpleNamespace
 
 import numpy as np
@@ -80,5 +82,35 @@ def test_panel_waits_for_latest_frame_before_showing_new_result(monkeypatch):
         assert "我们明天再见" in panel.debug.toPlainText()
     finally:
         panel.listener = None
+        panel.close()
+        qt.processEvents()
+
+
+def test_f8_native_message_pauses_and_restarts_capture(monkeypatch):
+    qt = QApplication.instance() or QApplication([])
+    rect = Rect(0, 0, 2560, 1440)
+    target = Target(10, 11, rect, rect, rect, "fixture", 96)
+    monkeypatch.setattr(app, "list_windows", lambda: [("fixture", (10, 11))])
+    monkeypatch.setattr(app, "foreground", lambda _: target)
+    panel = app.Panel()
+    try:
+        panel.timer.stop()
+        panel.worker.shutdown()
+        panel.windows.setCurrentIndex(1)
+        panel.start.click()
+        previous = panel.worker.latest.session
+        monkeypatch.setattr(panel.hotkeys, "attach", lambda _hwnd: None)
+        panel.hotkeys.hwnd = int(panel.winId())
+        panel.hotkeys.registered.add(1)
+        message = MSG()
+        message.message = 0x0312
+        message.wParam = 1
+        assert panel.nativeEvent(b"windows_generic_MSG", addressof(message)) == (True, 0)
+        assert panel.paused and panel.worker.latest.session is None
+        assert not panel.overlay.isVisible()
+        assert panel.nativeEvent(b"windows_generic_MSG", addressof(message)) == (True, 0)
+        assert not panel.paused and panel.worker.latest.session.generation > previous.generation
+    finally:
+        monkeypatch.undo()
         panel.close()
         qt.processEvents()

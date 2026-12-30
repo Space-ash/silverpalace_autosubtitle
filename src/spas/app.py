@@ -156,7 +156,7 @@ class Panel(QWidget):
         self.worker.start()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
-        self.timer.start(60)
+        self.timer.start(40)
 
     def mode_changed(self, index):
         self.backend.setEnabled(index != 0)

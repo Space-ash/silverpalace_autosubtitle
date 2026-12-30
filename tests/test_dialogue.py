@@ -90,11 +90,12 @@ def test_old_text_does_not_flash_back_after_fade():
     assert step(2, a).result is None
     assert step(3, a).result.match == hit
     assert not step(4, np.zeros_like(a)).result
-    step(5, a)
-    step(6, a)
+    # Old glyphs can return after the previous time-based cooldown.
+    step(12, a)
+    step(13, a)
     pool.job.set_result(Result(flow.ticket, Reading("旧句", 1), hit, 1, 1))
-    assert step(7, a).result is None
-    assert step(8, sample_image("另一句")).result is None
+    assert step(14, a).result is None
+    assert step(15, sample_image("另一句")).result is None
     assert flow.discarded == 1
 
 
