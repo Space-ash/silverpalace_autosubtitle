@@ -49,6 +49,7 @@ class State:
     result: Result | None = None
     discarded: int = 0
     observed_at: float = 0
+    has_dialogue: bool = False
 
 
 def evaluate(ticket, image, region, resolve, context, retry):
@@ -119,7 +120,14 @@ class Pipeline:
         )
 
     def update(self, status, result=None):
-        self.state = State(self.session, self.gate.generation, status, result, self.discarded)
+        self.state = State(
+            self.session,
+            self.gate.generation,
+            status,
+            result,
+            self.discarded,
+            has_dialogue=self.gate.reference is not None,
+        )
 
     def step(self, snap, now):
         if snap.session != self.session:
@@ -138,7 +146,8 @@ class Pipeline:
                 self.update("未检测到居中对白")
             elif previous != self.gate.generation:
                 if self.changed_at is None:
-                    self.changed_at, self.detected_at = snap.timestamp, perf_counter()
+                    self.changed_at = snap.captured_at or snap.timestamp
+                    self.detected_at = perf_counter()
                     self.input_at = snap.input_at
                 self.update("等待文字稳定")
             elif (

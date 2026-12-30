@@ -13,12 +13,18 @@ from .capture import open_backend
 from .game import foreground
 from .geometry import Target
 
+BASE_INTERVAL = 0.1
+BURST_INTERVAL = 1 / 30
+BURST_SECONDS = 0.5
+BURST_GAP = 0.1
+
 
 @dataclass(frozen=True)
 class Session:
     target: Target
     backend: int
     generation: int
+    low_latency: bool = False
 
 
 @dataclass(frozen=True)
@@ -31,6 +37,8 @@ class Snapshot:
     status: str = "未采集"
     image: np.ndarray | None = None
     input_at: float | None = None
+    boosted: bool = False
+    captured_at: float | None = None
 
 
 def diagnose(exc):
@@ -47,11 +55,31 @@ class Worker(Thread):
         self.cv = Condition()
         self.latest = Snapshot()
         self.done = False
+        self.input_at = None
+        self.burst_until = 0
+        self.burst = 0
 
     def select(self, session):
         with self.cv:
             if self.latest.session != session:
                 self.latest = Snapshot(session, status="启动采集" if session else "未采集")
+                self.input_at = None
+                self.burst_until = 0
+                self.cv.notify()
+
+    def advance(self, session, now):
+        with self.cv:
+            if (
+                self.done
+                or not session
+                or session != self.latest.session
+                or not session.low_latency
+            ):
+                return
+            self.input_at = now
+            if now >= self.burst_until + BURST_GAP:
+                self.burst_until = now + BURST_SECONDS
+                self.burst += 1
                 self.cv.notify()
 
     def publish(self, snap):
@@ -92,7 +120,13 @@ class Worker(Thread):
         last_frame = perf_counter()
         while not self.done and self.latest.session == session:
             start = perf_counter()
-            wait = 0.1
+            with self.cv:
+                burst = self.burst
+                boosted = start < self.burst_until
+                input_at = self.input_at
+            if input_at is not None and start - input_at > BURST_SECONDS:
+                input_at = None
+            wait = BURST_INTERVAL if boosted else BASE_INTERVAL
             try:
                 if foreground((target.hwnd, target.pid)) != target:
                     break
@@ -109,17 +143,23 @@ class Worker(Thread):
                     break
                 if image is not None:
                     last_frame, delay = now, 0.5
+                    captured_at = getattr(camera, "frame_at", None) or now
                     changed = old.image is not None and not np.array_equal(image, old.image)
                     status = "近黑帧，需换场景复测" if image.max() < 8 else "已取帧"
                     self.publish(
                         Snapshot(
-                            session,
-                            old.sequence + 1,
-                            old.changed + int(changed),
-                            now,
-                            (now - before) * 1000,
-                            status,
-                            image,
+                            session=session,
+                            sequence=old.sequence + 1,
+                            changed=old.changed + int(changed),
+                            timestamp=now,
+                            read_ms=(now - before) * 1000,
+                            status=status,
+                            image=image,
+                            input_at=input_at
+                            if input_at is not None and input_at <= captured_at
+                            else None,
+                            boosted=boosted,
+                            captured_at=captured_at,
                         )
                     )
                 elif now - last_frame > 2:
@@ -136,7 +176,9 @@ class Worker(Thread):
                 wait += perf_counter() - start
             with self.cv:
                 self.cv.wait_for(
-                    lambda: self.done or self.latest.session != session,
+                    lambda burst=burst: (
+                        self.done or self.latest.session != session or self.burst != burst
+                    ),
                     timeout=max(0, wait - (perf_counter() - start)),
                 )
         self.close(camera)

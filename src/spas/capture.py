@@ -2,6 +2,7 @@
 
 import sys
 from threading import Lock
+from time import perf_counter
 
 import numpy as np
 
@@ -19,6 +20,7 @@ class WGC:
             raise RuntimeError("WGC 按窗口采集需要 Windows 10 1903 或更高版本")
         self.lock = Lock()
         self.latest = None
+        self.frame_at = None
         self.closed = False
         self.capture = WindowsCapture(
             window_hwnd=target.hwnd,
@@ -28,13 +30,14 @@ class WGC:
 
         @self.capture.event
         def on_frame_arrived(frame, control):
+            arrived_at = perf_counter()
             try:
                 x, y, r, b = target.window_crop(frame.width, frame.height)
                 value = frame.frame_buffer[y:b, x:r, :3].copy()
             except (ValueError, IndexError, MemoryError) as exc:
                 value = ValueError(str(exc))
             with self.lock:
-                self.latest = value
+                self.latest = (value, arrived_at)
 
         @self.capture.event
         def on_closed():
@@ -46,7 +49,10 @@ class WGC:
         if self.closed or self.control.is_finished():
             raise RuntimeError("WGC 会话已关闭")
         with self.lock:
-            image, self.latest = self.latest, None
+            latest, self.latest = self.latest, None
+        if latest is None:
+            return None
+        image, self.frame_at = latest
         if isinstance(image, Exception):
             raise image
         return image
