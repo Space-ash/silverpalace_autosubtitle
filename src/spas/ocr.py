@@ -5,8 +5,6 @@ from pathlib import Path
 
 import numpy as np
 
-from .matcher import lookup
-
 
 @lru_cache(maxsize=1)
 def engine():
@@ -35,8 +33,7 @@ def recognize(image):
     rows = rows or []
     text = "".join(row[1] for row in rows)
     score = min((float(row[2]) for row in rows), default=0)
-    line, reason = lookup(text, score)
-    return text, score, line, reason
+    return text, score
 
 
 def sample_image(text="今晚的月亮很美"):

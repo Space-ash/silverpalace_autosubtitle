@@ -6,6 +6,7 @@ from threading import Event, Thread
 from time import perf_counter
 
 from .detection import Gate, locate
+from .model import Match
 from .reading import Reading, read_region
 from .worker import Session
 
@@ -22,7 +23,7 @@ class Ticket:
 class Result:
     ticket: Ticket
     reading: Reading
-    match: object
+    match: Match | None
     ocr_ms: float
     match_ms: float
 

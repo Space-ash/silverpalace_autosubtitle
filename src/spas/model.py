@@ -1,0 +1,28 @@
+"""Shared data types. Text normalization never changes the displayed English."""
+
+import re
+import unicodedata
+from dataclasses import dataclass
+
+
+def normalize(text):
+    value = unicodedata.normalize("NFKC", text)
+    return re.sub(r"[\s\u200b\ufeff。.…，,!?、;:~“”\"‘’'—·「」【】（）()\[\]]+", "", value)
+
+
+@dataclass(frozen=True)
+class Line:
+    id: str
+    zh: str
+    en: str
+    speaker: str = ""
+    scene: str = ""
+
+
+@dataclass(frozen=True)
+class Match:
+    reason: str
+    score: float = 0.0
+    line: Line | None = None
+    scene: str = ""
+    retry: bool = False

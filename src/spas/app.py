@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 
 from .capture import BACKENDS
 from .game import foreground, list_windows
+from .matcher import lookup
 from .ocr import recognize, sample_image
 from .overlay import Overlay, test_sentence
 from .worker import Session, Worker
@@ -229,7 +230,8 @@ class Panel(QWidget):
     def check_ocr(self):
         if self.job and self.job.done():
             try:
-                text, score, line, reason = self.job.result()
+                text, score = self.job.result()
+                line, reason = lookup(text, score)
                 match = f"{line.id}  ·  {line.en}" if line else reason
                 self.result.setText(f"{text[:100]}  ·  OCR {score:.3f}\n{match}")
             except Exception as exc:  # noqa: BLE001 - isolate the model and image decoder

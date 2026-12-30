@@ -1,17 +1,4 @@
-"""Fictional local dialogue only. Do not guess when evidence is ambiguous."""
-
-import re
-import unicodedata
-from dataclasses import dataclass
-
-
-@dataclass(frozen=True)
-class Line:
-    id: str
-    zh: str
-    en: str
-    speaker: str = ""
-
+from .model import Line, normalize
 
 SAMPLE = (
     Line("demo-1", "今晚的月亮很美。", "The moon is beautiful tonight."),
@@ -20,10 +7,6 @@ SAMPLE = (
     Line("demo-4", "再见。", "Farewell.", "阿星"),
     Line("demo-5", "欢迎回来，{name}。", "Welcome back, {name}."),
 )
-
-
-def normalize(text):
-    return re.sub(r"[\s。.…]+", "", unicodedata.normalize("NFKC", text))
 
 
 def lookup(zh, confidence, lines=SAMPLE, speaker="", player=""):

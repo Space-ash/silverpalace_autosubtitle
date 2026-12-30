@@ -52,8 +52,9 @@ def test_conservative_lookup():
 
 @pytest.mark.parametrize("text,key", [("今晚的月亮很美", "demo-1"), ("我们明天再见", "demo-2")])
 def test_real_cpu_ocr(text, key):
-    observed, score, line, _ = recognize(sample_image(text))
+    observed, score = recognize(sample_image(text))
     assert normalize(observed) == text
+    line, _ = lookup(observed, score)
     assert line.id == key and score >= 0.85
 
 
@@ -61,8 +62,9 @@ def test_real_cpu_ocr(text, key):
 def test_1440p_dialogue_strip(text, key):
     strip = np.pad(sample_image(text), ((8, 8), (356, 356), (0, 0)))
     assert strip.shape == (144, 1792, 3)
-    observed, score, line, _ = recognize(strip)
+    observed, score = recognize(strip)
     assert normalize(observed) == text
+    line, _ = lookup(observed, score)
     assert line.id == key and score >= 0.85
 
 

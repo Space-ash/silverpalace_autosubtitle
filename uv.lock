@@ -211,6 +211,16 @@ wheels = [
 ]
 
 [[package]]
+name = "rapidfuzz"
+version = "3.14.7"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/9a/60/4556b7bbb1481b7dd6e74c5d6cade032a50eb9f85e755f006d7d9ab474f0/rapidfuzz-3.14.7.tar.gz", hash = "sha256:a4d1f23f117ba0a74ad0fa68451fe0b823900554231370b9d1e6d5fb2642deec", size = 67704714, upload-time = "2026-12-01T20:15:26.812Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/d2/19/638d47bc2daebea7b2f1c7632bf2f3271154e0a18b5b736265971f75b5c3/rapidfuzz-3.14.7-cp312-cp312-win_amd64.whl", hash = "sha256:9c01f61711fd1edaf5221583e6260b88d982cceb3a47e1c6c82857f8ee6518df", size = 1695945, upload-time = "2026-12-01T20:13:00.724Z" },
+    { url = "https://files.pythonhosted.org/packages/93/f3/727d31eaf1df85fba471b5430d01a9f176bcd8cd79eaa566eed61c25c31b/rapidfuzz-3.14.7-pp312-pypy312_pp80-win_amd64.whl", hash = "sha256:8a238e89a32599b03b16423590045d3283d124d90dafda6999f65eca8a3fe8af", size = 1738568, upload-time = "2026-12-01T20:15:23.031Z" },
+]
+
+[[package]]
 name = "rapidocr-onnxruntime"
 version = "1.4.4"
 source = { registry = "https://pypi.org/simple" }
@@ -267,10 +277,12 @@ dependencies = [
     { name = "dxcam" },
     { name = "mss" },
     { name = "numpy" },
+    { name = "opencv-python" },
     { name = "pillow" },
     { name = "psutil" },
     { name = "pyside6-essentials" },
     { name = "pywin32" },
+    { name = "rapidfuzz" },
     { name = "rapidocr-onnxruntime" },
     { name = "windows-capture" },
 ]
@@ -287,10 +299,12 @@ requires-dist = [
     { name = "dxcam", specifier = "==0.3.0" },
     { name = "mss", specifier = ">=10.2" },
     { name = "numpy", specifier = ">=2,<3" },
+    { name = "opencv-python", specifier = ">=4.10" },
     { name = "pillow", specifier = ">=11" },
     { name = "psutil", specifier = ">=6" },
     { name = "pyside6-essentials", specifier = ">=6.8,<7" },
     { name = "pywin32", specifier = ">=308" },
+    { name = "rapidfuzz", specifier = ">=3.12,<4" },
     { name = "rapidocr-onnxruntime", specifier = ">=1.4.4" },
     { name = "windows-capture", specifier = ">=2.0.1,<3" },
 ]

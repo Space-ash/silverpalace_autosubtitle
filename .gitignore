@@ -17,3 +17,9 @@ dist/
 .env
 .vscode/
 .idea/
+commissions*.json
+*.part
+config.json
+*.db-*
+*.jpeg
+*.webp

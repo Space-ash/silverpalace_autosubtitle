@@ -213,7 +213,7 @@ def run(mode, seconds, timeout, backend):
 
 def read_line(image):
     start = time.perf_counter()
-    text, score, _, _ = recognize(image)
+    text, score = recognize(image)
     return text, score, (time.perf_counter() - start) * 1000
 
 
