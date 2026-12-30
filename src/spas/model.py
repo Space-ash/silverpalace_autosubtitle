@@ -26,3 +26,4 @@ class Match:
     line: Line | None = None
     scene: str = ""
     retry: bool = False
+    ambiguous: bool = False

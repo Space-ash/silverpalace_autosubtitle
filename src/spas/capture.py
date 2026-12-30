@@ -61,7 +61,7 @@ class DXGI:
     def __init__(self, target):
         import dxcam
 
-        self.region = target.client.chinese.relative(target.monitor)
+        self.region = target.chinese.relative(target.monitor)
         # DXcam 0.3 indexes outputs per adapter, unlike EnumDisplayMonitors.
         # Use its pinned factory's device names and refuse an unknown mapping.
         for adapter, outputs in enumerate(getattr(dxcam, "__factory").outputs):
@@ -85,7 +85,7 @@ class BitBlt:
     def __init__(self, target):
         import mss
 
-        box = target.client.chinese
+        box = target.chinese
         box.relative(target.monitor)
         self.region = {"left": box.x, "top": box.y, "width": box.w, "height": box.h}
         self.session = mss.MSS()

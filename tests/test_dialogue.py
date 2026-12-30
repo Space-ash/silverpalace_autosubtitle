@@ -6,6 +6,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from spas.detection import Gate, locate, same
 from spas.geometry import Rect, Target
+from spas.model import Line, Match
 from spas.ocr import sample_image
 from spas.pipeline import Pipeline, Result
 from spas.reading import Reading, read_region
@@ -57,6 +58,44 @@ class Delayed:
     def submit(self, *args):
         self.job = Future()
         return self.job
+
+
+def test_wrapped_left_aligned_second_line():
+    image = Image.new("RGB", (1792, 144), "#25324b")
+    pen = ImageDraw.Draw(image)
+    font = ImageFont.truetype("msyh.ttc", 30)
+    pen.text((310, 32), "木桥边的守夜人", font=font, fill=(217, 201, 118))
+    pen.text(
+        (555, 32), "沿着河岸一直往前走就能看见老木桥还有那座很高的钟楼。", font=font, fill="white"
+    )
+    pen.text((310, 75), "明天再见。", font=font, fill="white")
+    region = locate(np.array(image)[:, :, ::-1].copy())
+    assert len(region.lines) == 2 and region.lines[1][0] < 330
+
+
+def test_old_text_does_not_flash_back_after_fade():
+    screen = Rect(0, 0, 2560, 1440)
+    session = Session(Target(1, 2, screen, screen, screen, "test", 96), 2, 1)
+    pool = Delayed()
+    flow = Pipeline(pool)
+    a = sample_image()
+
+    def step(n, image):
+        return flow.step(Snapshot(session, n, timestamp=n * 0.2, image=image), n * 0.2)
+
+    hit = Match("精确匹配", 100, Line("1", "旧句", "Old line."))
+    step(1, a)
+    step(2, a)
+    pool.job.set_result(Result(flow.ticket, Reading("旧句", 1), hit, 1, 1))
+    assert step(2, a).result is None
+    assert step(3, a).result.match == hit
+    assert not step(4, np.zeros_like(a)).result
+    step(5, a)
+    step(6, a)
+    pool.job.set_result(Result(flow.ticket, Reading("旧句", 1), hit, 1, 1))
+    assert step(7, a).result is None
+    assert step(8, sample_image("另一句")).result is None
+    assert flow.discarded == 1
 
 
 def test_skip_and_disappear_and_focus():

@@ -1,9 +1,12 @@
-"""Phase 0 diagnostics. Screen pixels only exist in memory."""
+"""Manual listening and diagnostics. Screen pixels only exist in memory."""
 
 import logging
 import os
+import sqlite3
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from time import perf_counter
 
@@ -18,15 +21,21 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QTabWidget,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
 
 from .capture import BACKENDS
+from .controls import Calibration, Hotkeys
+from .database import Library, build, default_path
 from .game import foreground, list_windows
 from .matcher import lookup
 from .ocr import recognize, sample_image
 from .overlay import Overlay, test_sentence
+from .pipeline import Listener
+from .resolver import Resolver
 from .worker import Session, Worker
 
 STYLE = """
@@ -34,12 +43,16 @@ QWidget { background:#10171f; color:#e2e9ef; font: 14px 'Microsoft YaHei UI'; }
 QLabel#title { font-size:23px; font-weight:600; }
 QLabel#hint { color:#a0b3c7; }
 QLabel#gold { color:#efcd8e; font-weight:600; }
-QComboBox, QPushButton { background:#1e2b39; border:1px solid #374757;
+QComboBox, QPushButton, QSpinBox, QLineEdit { background:#1e2b39; border:1px solid #374757;
     padding:8px 12px; border-radius:5px; }
 QComboBox:hover, QPushButton:hover { background:#2b3b4e; }
 QPushButton#start { background:#edcb8e; color:#172332; font-weight:600; }
 QPushButton:disabled, QComboBox:disabled {color:#748090; }
 QLabel#image { background:#0b1119; border-radius:5px; color:#8798aa; }
+QTabBar::tab {padding:8px 16px; color:#acbccf;}
+QTabBar::tab:selected {background:#1e2b39; color:#efcd8e;}
+QTabWidget::pane, QTextBrowser {border:1px solid #374757;}
+QTextBrowser {padding:8px;background:#0b1119;}
 """
 
 
@@ -61,9 +74,9 @@ def row(layout, *items):
 class Panel(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("SilverPalace AutoSubtitle · 0.0.1")
-        self.setMinimumWidth(590)
-        self.resize(670, 610)
+        self.setWindowTitle("SilverPalace AutoSubtitle · 0.1.0")
+        self.setMinimumWidth(610)
+        self.resize(720, 730)
         self.setStyleSheet(STYLE)
         self.overlay = Overlay()
         self.worker = Worker()
@@ -74,11 +87,16 @@ class Panel(QWidget):
         self.generation = 0
         self.preview_time = 0
         self.last_stats = ""
+        self.listener = None
+        self.hotkeys = Hotkeys()
+        self.paused = self.hidden_text = False
+        self.import_job = self.cleanup = None
+        self.last_ticket = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(26, 22, 26, 24)
         layout.setSpacing(12)
-        layout.addWidget(label("SILVER PALACE    /    PHASE 0", "gold"))
-        layout.addWidget(label("全屏字幕诊断", "title"))
+        layout.addWidget(label("SILVER PALACE    /    0.1", "gold"))
+        layout.addWidget(label("英语剧情字幕", "title"))
         layout.addWidget(
             label("先选游戏主窗口，排除启动器。开始后切回目标窗口，切出即暂停。", "hint")
         )
@@ -89,29 +107,42 @@ class Panel(QWidget):
         self.refresh.clicked.connect(self.populate)
         row(layout, self.windows, self.refresh)
         self.mode = QComboBox()
-        self.mode.addItems(["01   仅测试字幕", "02   仅采集", "03   采集 + 测试字幕"])
+        self.mode.addItems(["仅测试字幕", "仅采集", "采集 + 测试字幕", "连续英文字幕"])
         self.backend = QComboBox()
         self.backend.addItems(BACKENDS)
         self.backend.setEnabled(False)
-        self.mode.currentIndexChanged.connect(lambda i: self.backend.setEnabled(i != 0))
+        self.mode.currentIndexChanged.connect(self.mode_changed)
         self.start = QPushButton("开始测试")
+        self.mode.setCurrentIndex(3)
         self.start.setObjectName("start")
         self.start.clicked.connect(self.toggle)
         row(layout, self.mode, self.backend, self.start)
         self.state = label("尚未开始", "gold")
         layout.addWidget(self.state)
-        self.stats = label("先检查底部英文与计数器是否在屏幕上可见。", "hint")
+        self.stats = label("F8 暂停或恢复    ·    F10 隐藏或显示    ·    Ctrl+F8 重新识别", "hint")
         layout.addWidget(self.stats)
         self.preview = label("中文区域预览  ·  仅在目标前台时更新", "image")
         self.preview.setAlignment(Qt.AlignCenter)
         self.preview.setFixedHeight(84)
         layout.addWidget(self.preview)
-        layout.addWidget(
-            label(
-                "采集正常但看不到字幕时，可手动切换无边框后复测。显示器采集会包含遮挡物。", "hint"
-            )
+        self.import_button = QPushButton("导入 Wiki JSON…")
+        self.import_button.clicked.connect(self.choose_import)
+        self.database = label("", "hint")
+        row(layout, self.database, self.import_button)
+        self.database.setMinimumWidth(310)
+        self.database.setText(self.database_status())
+        self.tabs = QTabWidget()
+        layout.addWidget(self.tabs, 1)
+        self.debug = QTextBrowser()
+        self.debug.setPlainText(
+            "启动后显示最近一次 OCR 原文、匹配依据和完整英文。切出时清空画面，保留本次文字供查看。"
         )
-        layout.addSpacing(8)
+        self.tabs.addTab(self.debug, "最近识别")
+        self.calibration = Calibration()
+        self.tabs.addTab(self.calibration, "区域与角色")
+        offline = QWidget()
+        self.tabs.addTab(offline, "单图测试")
+        layout = QVBoxLayout(offline)
         layout.addWidget(label("离线单图识别   /   仅含虚构样本", "gold"))
         self.sample = QPushButton("识别自制样图")
         self.sample.clicked.connect(lambda: self.submit(None))
@@ -127,6 +158,61 @@ class Panel(QWidget):
         self.timer.timeout.connect(self.tick)
         self.timer.start(60)
 
+    def mode_changed(self, index):
+        self.backend.setEnabled(index != 0)
+        self.start.setText("开始监听" if index == 3 else "开始测试")
+
+    def database_status(self):
+        if not default_path().exists():
+            return "尚未导入，仍可运行 OCR 和诊断"
+        try:
+            with closing(Library(default_path())) as library:
+                info = library.info()
+                return f"本地台词库   ·   {info['texts']} 条   ·   {info['tasks']} 个任务"
+        except (KeyError, sqlite3.Error):
+            return "数据库异常，请重新导入"
+
+    def choose_import(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择 commissions_dialogues.json", "", "Wiki JSON (*.json)"
+        )
+        if path:
+            self.import_button.setEnabled(False)
+            self.start.setEnabled(False)
+            self.database.setText("正在验证结构并构建临时库…")
+            self.import_job = self.pool.submit(build, Path(path))
+
+    def check_jobs(self):
+        if self.cleanup and self.cleanup.done():
+            self.cleanup = None
+            self.start.setEnabled(True)
+            self.import_button.setEnabled(True)
+        if self.import_job and self.import_job.done():
+            error = self.import_job.exception()
+            if error:
+                self.database.setText("导入失败，原库未变 · " + type(error).__name__)
+                self.debug.setPlainText(str(error)[:240])
+                self.tabs.setCurrentIndex(0)
+            else:
+                self.database.setText(self.database_status())
+                self.debug.setPlainText("已验证并切换至新库。请开始监听。")
+            self.import_job = None
+            self.start.setEnabled(self.job is None)
+            self.import_button.setEnabled(True)
+
+    def nativeEvent(self, event_type, message):
+        key = self.hotkeys.command(message) if hasattr(self, "hotkeys") else None
+        if not key:
+            return super().nativeEvent(event_type, message)
+        if key == 1:
+            self.paused = not self.paused
+        elif key == 2:
+            self.hidden_text = not self.hidden_text
+        elif key == 3 and not self.paused:
+            self.target = None
+        self.tick()
+        return True, 0
+
     def populate(self):
         old = self.windows.currentData()
         self.windows.clear()
@@ -141,34 +227,105 @@ class Panel(QWidget):
             self.state.setText("请先选择窗口")
             return
         self.running = not self.running
-        for control in (self.windows, self.mode, self.refresh):
+        for control in (
+            self.windows,
+            self.mode,
+            self.refresh,
+            self.calibration,
+            self.import_button,
+            self.sample,
+            self.file,
+        ):
             control.setEnabled(not self.running)
         self.backend.setEnabled(not self.running and self.mode.currentIndex() != 0)
-        self.start.setText("停止测试" if self.running else "开始测试")
+        self.paused = self.hidden_text = False
+        live = self.mode.currentIndex() == 3
+        self.start.setText(
+            ("停止监听" if self.running else "开始监听")
+            if live
+            else ("停止测试" if self.running else "开始测试")
+        )
         if self.running:
             self.last_stats = ""
             self.stats.setText("等待测试结果")
+            if live:
+                self.debug.setPlainText("等待中文对白…")
+                self.tabs.setCurrentIndex(0)
+                gender = ("", "M", "F")[self.calibration.gender.currentIndex()]
+                self.listener = Listener(
+                    self.worker,
+                    Resolver(player=self.calibration.player.text().strip(), gender=gender),
+                )
+                self.listener.start()
+        elif self.listener:
+            self.worker.select(None)
+            self.listener.stop_event.set()
+            self.cleanup = self.pool.submit(self.listener.join)
+            self.listener = None
+            self.start.setEnabled(False)
+            self.import_button.setEnabled(False)
         self.tick()
+
+    def dialogue(self, snap, info):
+        state = self.listener.latest
+        if not snap.session or state.session != snap.session or snap.image is None:
+            return ""
+        info.append(state.status)
+        result = state.result
+        if not result:
+            return ""
+        reading, hit = result.reading, result.match
+        english = hit.line.en if hit.line else ""
+        if self.last_ticket != result.ticket:
+            if state.observed_at < snap.timestamp:
+                return ""
+            self.last_ticket = result.ticket
+            self.debug.setPlainText(
+                f"OCR  {reading.confidence:.3f}    {reading.speaker}    {reading.text}\n"
+                f"{hit.reason}    {hit.score:.1f} / 100    ID  {hit.line.id if hit.line else '—'}\n"
+                f"识别 {result.ocr_ms:.0f} ms    匹配 {result.match_ms:.1f} ms    丢弃 {state.discarded} 次\n\n"
+                f"{english or '未显示英文'}"
+            )
+        return english
 
     def tick(self):
         self.check_ocr()
+        self.check_jobs()
         identity = self.windows.currentData()
         target = foreground(identity) if self.running else None
         mode = self.mode.currentIndex()
+        self.hotkeys.attach(int(self.winId()) if target and mode == 3 else None)
+        self.start.setToolTip(
+            "快捷键冲突 " + "、".join(self.hotkeys.errors) if self.hotkeys.errors else ""
+        )
+        if self.paused:
+            target = None
         if target != self.target:
             self.overlay.hide()
             self.target = target
             self.generation += 1
             self.since = perf_counter()
+            capture_target = target
+            if target and mode:
+                roi = self.calibration.crop(target.client)
+                if mode != 1 and roi.y + roi.h > target.client.english.y:
+                    self.worker.select(None)
+                    self.state.setText("中文区域与英文重叠，请停止后调整")
+                    self.overlay.hide()
+                    self.target = None
+                    return
+                capture_target = replace(target, roi=roi)
             self.worker.select(
-                Session(target, self.backend.currentIndex(), self.generation)
+                Session(capture_target, self.backend.currentIndex(), self.generation)
                 if target and mode
                 else None
             )
             self.preview.setText("无活动画面")
         if not target:
             if not self.running:
-                status = "测试已停止"
+                status = "已停止"
+            elif self.paused:
+                status = "已手动暂停 · F8 恢复"
             elif not win32gui.IsWindow(identity[0]):
                 status = "目标窗口已关闭，请停止后刷新并重新选择"
             else:
@@ -184,14 +341,26 @@ class Panel(QWidget):
             f"{target.dpi / 96:.0%}  ·  {target.device}"
         )
         info = []
-        if mode != 1:
+        snap = self.worker.latest
+        if mode == 3:
+            text = self.dialogue(snap, info)
+            if self.hidden_text:
+                text = ""
+                info.append("已隐藏 · F10 显示")
+            if self.hotkeys.errors:
+                info.append("热键冲突 " + "、".join(self.hotkeys.errors))
+        else:
+            text = test_sentence(int(now - self.since)) if mode != 1 else ""
+        if text:
             try:
-                ok = self.overlay.display(target, test_sentence(int(now - self.since)))
-                info.append("字幕样式正常，可见性需目视" if ok else "字幕样式异常")
+                ok = self.overlay.display(target, text)
+                if mode != 3 or not ok:
+                    info.append("字幕样式正常，可见性需目视" if ok else "字幕样式异常")
             except (RuntimeError, pywintypes.error, OSError) as exc:
                 self.overlay.hide()
                 info.append("字幕窗失败 · " + type(exc).__name__)
-        snap = self.worker.latest
+        else:
+            self.overlay.hide()
         if mode and snap.session and snap.session.generation == self.generation:
             info.append(
                 f"{snap.status}  ·  {snap.sequence} 帧 / {snap.changed} 次变化  ·  "
@@ -222,6 +391,7 @@ class Panel(QWidget):
             self.submit(Path(path))
 
     def submit(self, path):
+        self.start.setEnabled(False)
         self.sample.setEnabled(False)
         self.file.setEnabled(False)
         self.result.setText("正在本地识别…")
@@ -237,14 +407,19 @@ class Panel(QWidget):
             except Exception as exc:  # noqa: BLE001 - isolate the model and image decoder
                 self.result.setText("单图识别失败  ·  " + type(exc).__name__)
             self.job = None
+            self.start.setEnabled(not self.import_job and not self.cleanup)
             self.sample.setEnabled(True)
             self.file.setEnabled(True)
 
     def closeEvent(self, event):
         self.timer.stop()
+        self.hotkeys.attach(None)
         self.overlay.close()
+        self.worker.select(None)
+        if self.listener:
+            self.listener.shutdown()
         self.worker.shutdown()
-        self.pool.shutdown(wait=True, cancel_futures=True)
+        self.pool.shutdown(wait=True)
         event.accept()
 
 

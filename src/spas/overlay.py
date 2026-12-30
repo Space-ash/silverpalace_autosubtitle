@@ -3,7 +3,7 @@
 import win32con as wc
 import win32gui as gui
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QTextLayout, QTextOption
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QWidget
 
 STYLES = wc.WS_EX_LAYERED | wc.WS_EX_TRANSPARENT | wc.WS_EX_TOOLWINDOW | 0x08000000
@@ -14,21 +14,18 @@ def wrap_text(text, width, height):
     text = " ".join(text.split())
     font = QFont("Segoe UI")
     font.setWeight(QFont.DemiBold)
-    option = QTextOption()
-    option.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
     start = max(8, round(height * 34 / 94))
+    cuts = [i for i, char in enumerate(text) if char == " "]
+    cut = min(cuts, key=lambda i: abs(i - len(text) / 2)) if cuts else len(text) // 2
+    lines = [text[:cut].rstrip(), text[cut:].lstrip()]
     for px in range(start, 5, -1):
         font.setPixelSize(px)
-        layout = QTextLayout(text, font)
-        layout.setTextOption(option)
-        layout.beginLayout()
-        lines = []
-        while (line := layout.createLine()).isValid():
-            line.setLineWidth(max(1, width - 12))
-            lines.append(text[line.textStart() : line.textStart() + line.textLength()].strip())
-        layout.endLayout()
-        if len(lines) <= 2 and len(lines) * px * 1.24 <= height - 4:
-            break
+        measure = QFontMetricsF(font).horizontalAdvance
+        available = max(1, width - 12)
+        if measure(text) <= available:
+            return font, [text]
+        if 2 * px * 1.24 <= height - 4 and max(map(measure, lines)) <= available:
+            return font, lines
     return font, lines
 
 

@@ -83,7 +83,12 @@ class Matcher:
             if len(choices) > 1 and score - choices[1][1] < 5:
                 return Match("相似候选分差不足", score)
             # Never complete an unfinished prefix or a fragment with a guessed ending.
-            if best.startswith(key) or best.endswith(key):
+            if (
+                best.startswith(key)
+                or best.endswith(key)
+                or key.startswith(best)
+                or key.endswith(best)
+            ):
                 return Match("可能仍在逐字显示", score)
             rows = self.catalog.find(best)
             reason = "模糊匹配"
@@ -102,7 +107,7 @@ class Matcher:
                 rows = local
                 reason += " · 场景"
         if len({r.en for r in rows}) > 1:
-            return Match("同文异译，无法消歧", score)
+            return Match("同文异译，无法消歧", score, ambiguous=True)
         line = rows[0]
         en = expand(line.en, self.player, self.gender)
         if not en.strip():

@@ -1,7 +1,7 @@
 """Poll the existing latest-frame mailbox. Never queue a backlog of OCR jobs."""
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import Event, Thread
 from time import perf_counter
 
@@ -35,14 +35,24 @@ class State:
     status: str = "已暂停"
     result: Result | None = None
     discarded: int = 0
+    observed_at: float = 0
 
 
-def evaluate(ticket, image, region, resolve, context):
+def evaluate(ticket, image, region, resolve, context, retry):
     start = perf_counter()
-    reading = read_region(image, region)
+    reading = read_region(image, region, enhance=retry, with_name=False)
     middle = perf_counter()
     match = resolve(reading, context) if resolve else None
-    return Result(ticket, reading, match, (middle - start) * 1000, (perf_counter() - middle) * 1000)
+    ocr = middle - start
+    if region.speaker and match and (match.ambiguous or "场景" in match.reason):
+        # Read the name only when it can change the outcome.
+        before = perf_counter()
+        name = read_region(image, replace(region, lines=(region.speaker,), speaker=None))
+        ocr += perf_counter() - before
+        if name.confidence >= 0.9:
+            reading = replace(reading, speaker=name.text)
+            match = resolve(reading, context)
+    return Result(ticket, reading, match, ocr * 1000, (perf_counter() - start - ocr) * 1000)
 
 
 class Pipeline:
@@ -57,8 +67,11 @@ class Pipeline:
     def reset(self, session):
         self.session = session
         self.gate = Gate()
-        self.sequence = -1
+        self.frame = None
         self.context = None
+        self.retired = None
+        self.held = None
+        self.absence_since = None
         self.misses = 0
         self.state = State(
             session, status="等待画面" if session else "已暂停", discarded=self.discarded
@@ -70,20 +83,51 @@ class Pipeline:
     def step(self, snap, now):
         if snap.session != self.session:
             self.reset(snap.session)
+        previous_result = self.state.result
+        frame = (snap.sequence, snap.timestamp)
         ready = False
         if snap.image is None or not self.session or now - snap.timestamp > 2:
             self.gate.observe(None, now)
             self.update(snap.status)
-        elif snap.sequence != self.sequence:
-            self.sequence = snap.sequence
-            region = locate(snap.image)
+        elif frame != self.frame:
+            self.frame = frame
+            region = locate(snap.image, self.session.target.client.h / 1440)
             previous = self.gate.generation
             ready = self.gate.observe(region, snap.timestamp)
             if region is None:
                 self.update("未检测到居中对白")
-            elif previous != self.gate.generation:
-                self.update("等待文字稳定")
+            else:
+                if previous != self.gate.generation:
+                    self.update("等待文字稳定")
+        if self.gate.reference is not None:
+            self.absence_since = None
+        elif self.absence_since is None:
+            self.absence_since = now
+        elif now - self.absence_since >= 2:
+            self.context = None
+        if (
+            previous_result
+            and previous_result.match
+            and previous_result.match.line
+            and not self.state.result
+        ):
+            self.retired = (previous_result.match.line.id, now + 0.9)
+        if self.held:
+            if self.held.ticket.generation != self.gate.generation:
+                self.held = None
+                self.discarded += 1
+            elif now >= self.retired[1] and snap.timestamp >= self.retired[1]:
+                self.update(self.held.match.reason, self.held)
+                self.held = None
         if self.job is not None and self.job.done():
+            # A fast recognizer may finish before the next captured frame.
+            # Only display after at least one subsequent observation agrees.
+            if (
+                self.ticket.session == self.session
+                and self.ticket.generation == self.gate.generation
+                and snap.timestamp <= self.ticket.timestamp
+            ):
+                return self.state
             job, self.job = self.job, None
             if (
                 self.ticket.session != self.session
@@ -99,6 +143,10 @@ class Pipeline:
                 result = job.result()
                 hit = result.match
                 if hit and hit.line:
+                    if self.retired and hit.line.id == self.retired[0] and now < self.retired[1]:
+                        self.held = result
+                        self.update("复核刚撤下的字幕")
+                        return self.state
                     self.context = hit.scene
                     self.misses = 0
                 else:
@@ -113,7 +161,13 @@ class Pipeline:
             self.gate.sent()
             self.update("识别中")
             self.job = self.pool.submit(
-                evaluate, self.ticket, snap.image, region, self.resolve, self.context
+                evaluate,
+                self.ticket,
+                snap.image,
+                region,
+                self.resolve,
+                self.context,
+                self.gate.attempts > 1,
             )
         return self.state
 
@@ -132,7 +186,9 @@ class Listener(Thread):
             while not self.stop_event.is_set():
                 snap = self.worker.latest
                 state = flow.step(snap, perf_counter())
-                if self.worker.latest.session == state.session:
+                if self.worker.latest is snap:
+                    self.latest = replace(state, observed_at=snap.timestamp)
+                elif not state.result and self.worker.latest.session == state.session:
                     self.latest = state
                 self.stop_event.wait(0.025 if snap.session else 0.1)
             if self.resolve is not None:

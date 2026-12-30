@@ -14,16 +14,13 @@ class Region:
 
 
 def _bands(mask, scale):
-    _, w = mask.shape
     # Connect adjacent glyphs horizontally without merging separate text rows.
     kernel = np.ones((max(1, round(3 * scale)), max(5, round(62 * scale))), np.uint8)
     merged = cv2.dilate(mask, kernel)
     contours, _ = cv2.findContours(merged, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     for contour in contours:
         x, y, bw, bh = cv2.boundingRect(contour)
-        if not 12 * scale <= bh <= 62 * scale or abs(x + bw / 2 - w / 2) > max(
-            50 * scale, w * 0.054
-        ):
+        if not 12 * scale <= bh <= 62 * scale:
             continue
         xx, yy, ww, hh = cv2.boundingRect(mask[y : y + bh, x : x + bw])
         x += xx
@@ -34,9 +31,9 @@ def _bands(mask, scale):
         yield (x, y, x + ww, y + hh)
 
 
-def locate(image):
-    h, _w = image.shape[:2]
-    scale = h / 144
+def locate(image, scale=None):
+    h, w = image.shape[:2]
+    scale = scale if scale is not None else h / 144
     b, g, r = cv2.split(image)
     low = cv2.min(b, cv2.min(g, r))
     high = cv2.max(b, cv2.max(g, r))
@@ -51,9 +48,28 @@ def locate(image):
     )
     # Gold names precede the body on the same baseline in game. Centre the
     # whole line first, then split the prefix at the colour boundary.
-    lines = sorted(_bands(mask | gold, scale), key=lambda box: box[1])
+    bands = sorted(_bands(mask | gold, scale), key=lambda box: box[1])
+    lines = [
+        band for band in bands if abs((band[0] + band[2] - w) / 2) <= max(50 * scale, w * 0.054)
+    ]
     if not lines or len(lines) > 2:
         return None
+    # A wrapped continuation can be much shorter than the first row, and is
+    # aligned to the name or body start. Do not require it to be centred.
+    left, top, right, bottom = lines[0]
+    if len(lines) == 1 and right - left > w * 0.38:
+        offset = cv2.boundingRect(mask[top:bottom, left:right])[0]
+        continuations = [
+            b
+            for b in bands
+            if b[1] > bottom
+            and b[1] - bottom <= 28 * scale
+            and b[2] <= right + 40 * scale
+            and min(abs(b[0] - left), abs(b[0] - left - offset)) <= 48 * scale
+            and 0.55 * (bottom - top) <= b[3] - b[1] <= 1.45 * (bottom - top)
+        ]
+        if len(continuations) == 1:
+            lines.extend(continuations)
     selected = np.zeros_like(mask)
     body = []
     name = None
@@ -94,7 +110,6 @@ class Gate:
     def __init__(self):
         self.reference = None
         self.generation = 0
-        self.since = 0
         self.attempts = 0
         self.retry_at = 0
 
@@ -107,7 +122,6 @@ class Gate:
         if not same(self.reference, region):
             self.reference = region
             self.generation += 1
-            self.since = now
             self.attempts = 0
             self.retry_at = now + 0.15
             return False

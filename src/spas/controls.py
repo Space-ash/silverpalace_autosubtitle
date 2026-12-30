@@ -1,0 +1,75 @@
+"""Win32 foreground-only hotkeys and manual capture calibration."""
+
+import ctypes
+from ctypes import wintypes
+from typing import ClassVar
+
+from PySide6.QtWidgets import QComboBox, QFormLayout, QLineEdit, QSpinBox, QWidget
+
+
+class Hotkeys:
+    bindings: ClassVar = {1: (0, 0x77, "F8"), 2: (0, 0x79, "F10"), 3: (2, 0x77, "Ctrl+F8")}
+
+    def __init__(self):
+        self.hwnd = None
+        self.registered = set()
+        self.errors = []
+
+    def attach(self, hwnd):
+        if hwnd == self.hwnd:
+            return
+        for key in self.registered:
+            ctypes.windll.user32.UnregisterHotKey(wintypes.HWND(self.hwnd), key)
+        self.registered.clear()
+        self.errors.clear()
+        self.hwnd = hwnd
+        if hwnd:
+            for key, (mod, vk, title) in self.bindings.items():
+                if ctypes.windll.user32.RegisterHotKey(wintypes.HWND(hwnd), key, mod | 0x4000, vk):
+                    self.registered.add(key)
+                else:
+                    self.errors.append(title)
+
+    def command(self, message):
+        if self.hwnd:
+            msg = wintypes.MSG.from_address(int(message))
+            if msg.message == 0x0312 and msg.wParam in self.registered:
+                return msg.wParam
+        return None
+
+
+class Calibration(QWidget):
+    def __init__(self):
+        super().__init__()
+        form = QFormLayout(self)
+        form.setContentsMargins(0, 0, 0, 0)
+        self.width_pct = QSpinBox()
+        self.width_pct.setRange(35, 98)
+        self.width_pct.setValue(70)
+        self.center_pct = QSpinBox()
+        self.center_pct.setRange(55, 86)
+        self.center_pct.setValue(84)
+        self.height_pct = QSpinBox()
+        self.height_pct.setRange(6, 18)
+        self.height_pct.setValue(10)
+        for title, box in [
+            ("中文区域宽度", self.width_pct),
+            ("中心高度", self.center_pct),
+            ("区域高度", self.height_pct),
+        ]:
+            box.setSuffix("%")
+            form.addRow(title, box)
+        self.player = QLineEdit()
+        self.player.setMaxLength(48)
+        self.player.setPlaceholderText("选填，仅用于本次姓名占位符匹配")
+        form.addRow("玩家名", self.player)
+        self.gender = QComboBox()
+        self.gender.addItems(["未指定", "男", "女"])
+        form.addRow("主角性别", self.gender)
+
+    def crop(self, client):
+        return client.region(
+            self.width_pct.value() / 100,
+            self.height_pct.value() / 100,
+            self.center_pct.value() / 100,
+        )

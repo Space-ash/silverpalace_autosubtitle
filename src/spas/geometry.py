@@ -1,6 +1,6 @@
 """Physical desktop pixels throughout. Rectangles are half-open."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass(frozen=True)
@@ -42,6 +42,12 @@ class Target:
     monitor: Rect
     device: str
     dpi: int
+    # Calibration belongs to the capture session, not to Win32 window identity.
+    roi: Rect | None = field(default=None, compare=False)
+
+    @property
+    def chinese(self):
+        return self.roi or self.client.chinese
 
     def window_crop(self, width, height):
         if (width, height) == (self.client.w, self.client.h):
@@ -50,4 +56,4 @@ class Target:
             frame = self.bounds
         else:
             raise ValueError("WGC 帧尺寸与窗口不一致，请检查 DPI 或切换后端")
-        return self.client.chinese.relative(frame)
+        return self.chinese.relative(frame)
