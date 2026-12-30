@@ -7,7 +7,9 @@ from threading import Event, Thread
 from time import perf_counter
 
 from .detection import Gate, locate
+from .latency import Timing
 from .model import Match
+from .ocr import engine
 from .reading import Reading, read_region
 from .worker import Session
 
@@ -20,6 +22,7 @@ class Ticket:
     generation: int
     sequence: int
     timestamp: float
+    timing: Timing | None = None
 
     @property
     def trace_id(self):
@@ -35,6 +38,7 @@ class Result:
     match: Match | None
     ocr_ms: float
     match_ms: float
+    timing: Timing | None = None
 
 
 @dataclass(frozen=True)
@@ -49,19 +53,35 @@ class State:
 
 def evaluate(ticket, image, region, resolve, context, retry):
     start = perf_counter()
+    cold = not engine.cache_info().currsize
     reading = read_region(image, region, enhance=retry, with_name=False)
     middle = perf_counter()
+    recognized = middle
     match = resolve(reading, context) if resolve else None
     ocr = middle - start
     if region.speaker and match and (match.ambiguous or "场景" in match.reason):
         # Read the name only when it can change the outcome.
         before = perf_counter()
         name = read_region(image, replace(region, lines=(region.speaker,), speaker=None))
-        ocr += perf_counter() - before
+        recognized = perf_counter()
+        ocr += recognized - before
         if name.confidence >= 0.9:
             reading = replace(reading, speaker=name.text)
             match = resolve(reading, context)
-    result = Result(ticket, reading, match, ocr * 1000, (perf_counter() - start - ocr) * 1000)
+    end = perf_counter()
+    ocr_ms, match_ms = ocr * 1000, (end - start - ocr) * 1000
+    timing = ticket.timing
+    if timing:
+        timing = replace(
+            timing,
+            started_at=start,
+            recognized_at=recognized,
+            finished_at=end,
+            ocr_ms=ocr_ms,
+            match_ms=match_ms,
+            cold=cold,
+        )
+    result = Result(ticket, reading, match, ocr_ms, match_ms, timing)
     trace.debug(
         "ocr_result %s confidence=%.3f speaker=%r text=%r text_id=%s match=%r",
         ticket.trace_id,
@@ -75,9 +95,10 @@ def evaluate(ticket, image, region, resolve, context, retry):
 
 
 class Pipeline:
-    def __init__(self, pool, resolve=None):
+    def __init__(self, pool, resolve=None, latency=None):
         self.pool = pool
         self.resolve = resolve
+        self.latency = latency
         self.job = None
         self.ticket = None
         self.discarded = 0
@@ -88,6 +109,8 @@ class Pipeline:
         self.session = session
         self.gate = Gate()
         self.frame = None
+        self.changed_at = self.detected_at = self.input_at = None
+        self.confirmed_at = None
         self.context = None
         self.absence_since = None
         self.misses = 0
@@ -114,7 +137,18 @@ class Pipeline:
             if region is None:
                 self.update("未检测到居中对白")
             elif previous != self.gate.generation:
+                if self.changed_at is None:
+                    self.changed_at, self.detected_at = snap.timestamp, perf_counter()
+                    self.input_at = snap.input_at
                 self.update("等待文字稳定")
+            elif (
+                self.job is not None
+                and self.confirmed_at is None
+                and self.ticket.session == self.session
+                and self.ticket.generation == self.gate.generation
+                and snap.timestamp > self.ticket.timestamp
+            ):
+                self.confirmed_at = perf_counter()
         if previous != self.gate.generation:
             trace.debug(
                 "generation session=%s generation=%d frame=%d region=%s",
@@ -129,6 +163,8 @@ class Pipeline:
             self.absence_since = now
         elif now - self.absence_since >= 2:
             self.context = None
+        if self.gate.reference is None:
+            self.changed_at = self.detected_at = self.input_at = None
         if self.job is not None and self.job.done():
             # A fast recognizer may finish before the next captured frame.
             # Only display after at least one subsequent observation agrees.
@@ -139,6 +175,12 @@ class Pipeline:
             ):
                 return self.state
             job, self.job = self.job, None
+            error = job.exception()
+            result = None if error else job.result()
+            timing = result.timing if result else self.ticket.timing
+            if timing is not None:
+                timing = replace(timing, confirmed_at=self.confirmed_at)
+            self.confirmed_at = None
             if (
                 self.ticket.session != self.session
                 or self.ticket.generation != self.gate.generation
@@ -146,12 +188,14 @@ class Pipeline:
             ):
                 self.discarded += 1
                 trace.debug("ocr_discard %s reason=obsolete", self.ticket.trace_id)
+                self.record_discard(timing, "obsolete")
                 self.update(self.state.status, self.state.result)
-            elif job.exception():
-                self.update("识别失败 · " + type(job.exception()).__name__)
+            elif error:
+                self.record_discard(timing, "error")
+                self.update("识别失败 · " + type(error).__name__)
                 self.gate.retry(now)
             else:
-                result = job.result()
+                result = replace(result, timing=timing)
                 hit = result.match
                 if hit and hit.line:
                     # Repeated dialogue is valid when the current generation is
@@ -164,7 +208,9 @@ class Pipeline:
                     )
                     self.context = hit.scene
                     self.misses = 0
+                    self.changed_at = self.detected_at = self.input_at = None
                 else:
+                    self.record_discard(timing, "unmatched")
                     self.misses += 1
                     if self.misses >= 2:
                         self.context = None
@@ -172,7 +218,18 @@ class Pipeline:
                         self.gate.retry(now)
                 self.update(hit.reason if hit else "已识别", result)
         if ready and self.job is None:
-            self.ticket = Ticket(self.session, self.gate.generation, snap.sequence, snap.timestamp)
+            timing = Timing(
+                self.changed_at if self.changed_at is not None else snap.timestamp,
+                self.detected_at if self.detected_at is not None else perf_counter(),
+                snap.timestamp,
+                perf_counter(),
+                self.input_at,
+                snap.read_ms,
+                self.gate.attempts + 1,
+            )
+            self.ticket = Ticket(
+                self.session, self.gate.generation, snap.sequence, snap.timestamp, timing
+            )
             trace.debug("ocr_request %s attempt=%d", self.ticket.trace_id, self.gate.attempts + 1)
             self.gate.sent()
             self.update("识别中")
@@ -187,18 +244,25 @@ class Pipeline:
             )
         return self.state
 
+    def record_discard(self, timing, reason):
+        if timing is not None and self.latency is not None:
+            self.latency.record(
+                "discard", timing, perf_counter(), f"{self.ticket.trace_id} {reason}"
+            )
+
 
 class Listener(Thread):
-    def __init__(self, worker, resolve=None):
+    def __init__(self, worker, resolve=None, latency=None):
         super().__init__(name="dialogue")
         self.worker = worker
         self.resolve = resolve
+        self.latency = latency
         self.stop_event = Event()
         self.latest = State()
 
     def run(self):
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="ocr") as pool:
-            flow = Pipeline(pool, self.resolve)
+            flow = Pipeline(pool, self.resolve, self.latency)
             while not self.stop_event.is_set():
                 snap = self.worker.latest
                 state = flow.step(snap, perf_counter())

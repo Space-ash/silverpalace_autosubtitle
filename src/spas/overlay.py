@@ -3,6 +3,7 @@
 import ctypes
 import logging
 from ctypes import wintypes
+from time import perf_counter
 from zlib import crc32
 
 import win32con as wc
@@ -141,6 +142,7 @@ class Overlay:
         self.hwnd = None
         self.frame = None
         self.content = None
+        self.painted_at = self.presented_at = None
 
     def isVisible(self):
         return bool(self.hwnd and gui.IsWindowVisible(self.hwnd))
@@ -156,6 +158,7 @@ class Overlay:
         tag = ticket.trace_id if ticket else context
         trace.debug("display_request %s visible=%s english=%r", tag, visible, text)
         frame = render_frame(box, target.dpi, text)
+        self.painted_at = perf_counter()
         if self.hwnd is None:
             self.hwnd = gui.CreateWindowEx(
                 STYLES, "Static", "", wc.WS_POPUP, box.x, box.y, box.w, box.h, 0, 0, 0, None
@@ -185,6 +188,7 @@ class Overlay:
                 wc.SWP_NOACTIVATE | wc.SWP_NOMOVE | wc.SWP_NOSIZE | wc.SWP_SHOWWINDOW,
             )
             trace.debug("visibility %s visible=%s reason=show", tag, self.isVisible())
+        self.presented_at = perf_counter()
         return gui.GetWindowLong(self.hwnd, wc.GWL_EXSTYLE) & STYLES == STYLES
 
     def hide(self, reason="hide"):

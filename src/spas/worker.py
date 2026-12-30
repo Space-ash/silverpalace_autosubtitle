@@ -30,6 +30,7 @@ class Snapshot:
     read_ms: float = 0
     status: str = "未采集"
     image: np.ndarray | None = None
+    input_at: float | None = None
 
 
 def diagnose(exc):

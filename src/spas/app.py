@@ -32,6 +32,7 @@ from .capture import BACKENDS
 from .controls import Calibration, Hotkeys
 from .database import Library, build, default_path
 from .game import foreground, list_windows
+from .latency import Latency
 from .matcher import lookup
 from .ocr import recognize, sample_image
 from .overlay import Overlay, test_sentence
@@ -91,6 +92,9 @@ class Panel(QWidget):
         self.preview_time = 0
         self.last_stats = ""
         self.listener = None
+        self.latency = Latency()
+        self.last_measured_ticket = None
+        self.latency_refresh_at = 0
         self.hotkeys = Hotkeys(self.handle_hotkey)
         self.paused = self.hidden_text = False
         self.import_job = self.cleanup = None
@@ -145,6 +149,10 @@ class Panel(QWidget):
             "启动后显示最近一次 OCR 原文、匹配依据和完整英文。切出时清空画面，保留本次文字供查看。"
         )
         self.tabs.addTab(self.debug, "最近识别")
+        self.latency_view = QTextBrowser()
+        self.latency_view.setPlainText(self.latency.report())
+        self.tabs.addTab(self.latency_view, "字幕延迟")
+        self.tabs.currentChanged.connect(self.refresh_latency)
         self.calibration = Calibration()
         self.tabs.addTab(self.calibration, "区域与角色")
         offline = QWidget()
@@ -258,12 +266,15 @@ class Panel(QWidget):
             self.last_stats = ""
             self.stats.setText("等待测试结果")
             if live:
+                self.latency = Latency()
+                self.last_measured_ticket = None
                 self.debug.setPlainText("等待中文对白…")
                 self.tabs.setCurrentIndex(0)
                 gender = ("", "M", "F")[self.calibration.gender.currentIndex()]
                 self.listener = Listener(
                     self.worker,
                     Resolver(player=self.calibration.player.text().strip(), gender=gender),
+                    self.latency,
                 )
                 self.listener.start()
         elif self.listener:
@@ -306,9 +317,33 @@ class Panel(QWidget):
         self.rendered_ticket = None
         self.overlay.hide(reason)
 
+    def refresh_latency(self):
+        if self.tabs.currentWidget() is self.latency_view:
+            self.latency_refresh_at = perf_counter()
+            scroll = self.latency_view.verticalScrollBar().value()
+            self.latency_view.setPlainText(self.latency.report())
+            self.latency_view.verticalScrollBar().setValue(scroll)
+
+    def record_display(self, result, received_at):
+        if result.timing is None or result.ticket == self.last_measured_ticket:
+            return
+        self.last_measured_ticket = result.ticket
+        timing = replace(
+            result.timing,
+            received_at=received_at,
+            painted_at=self.overlay.painted_at,
+            presented_at=self.overlay.presented_at,
+        )
+        kind = "retry" if timing.attempt > 1 else "speculative" if timing.speculative else "normal"
+        self.latency.record(kind, timing, timing.presented_at, result.ticket.trace_id)
+        if timing.cold:
+            self.latency.record("cold", timing, timing.presented_at, result.ticket.trace_id)
+
     def tick(self):
         self.check_ocr()
         self.check_jobs()
+        if perf_counter() - self.latency_refresh_at > 0.5:
+            self.refresh_latency()
         identity = self.windows.currentData()
         target = foreground(identity) if self.running else None
         mode = self.mode.currentIndex()
@@ -364,6 +399,7 @@ class Panel(QWidget):
         )
         info = []
         state = self.listener.latest if mode == 3 else None
+        received_at = perf_counter()
         snap = self.worker.latest
         try:
             if state is not None:
@@ -376,6 +412,8 @@ class Panel(QWidget):
                     context = f"session={self.generation} generation={state.generation} frame={snap.sequence}"
                     ok = self.overlay.display(target, text, ticket=ticket, context=context)
                     self.rendered_ticket = ticket if ok else None
+                    if ok and ticket:
+                        self.record_display(state.result, received_at)
                     if not ok:
                         info.append("字幕样式异常")
                 if self.hotkeys.errors:
