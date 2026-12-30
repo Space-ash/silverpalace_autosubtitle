@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .advance_input import AdvanceInput
 from .capture import BACKENDS
 from .controls import Calibration, Hotkeys
 from .database import Library, build, default_path
@@ -38,7 +39,6 @@ from .matcher import lookup
 from .ocr import recognize, sample_image
 from .overlay import Overlay, test_sentence
 from .pipeline import Listener
-from .raw_input import AdvanceInput
 from .resolver import Resolver
 from .worker import Session, Worker
 
@@ -259,14 +259,6 @@ class Panel(QWidget):
         if self.advance_eligible() and self.worker.advance(self.worker.latest.session, received_at):
             self.latency.advance()
 
-    def nativeEvent(self, event_type, message):
-        advance_input = getattr(self, "advance_input", None)
-        if advance_input is not None and bytes(event_type) == b"windows_generic_MSG":
-            # Qt may bypass the application-wide filter for WM_INPUT. The target
-            # window still receives it before default processing and cleanup.
-            advance_input.handle(message)
-        return super().nativeEvent(event_type, message)
-
     def populate(self):
         old = self.windows.currentData()
         self.windows.clear()
@@ -305,6 +297,7 @@ class Panel(QWidget):
             self.stats.setText("等待测试结果")
             if live:
                 self.latency = Latency()
+                self.advance_input.samples = 0
                 self.last_measured_ticket = None
                 self.debug.setPlainText("等待中文对白…")
                 self.tabs.setCurrentIndex(0)
@@ -363,7 +356,7 @@ class Panel(QWidget):
         if self.tabs.currentWidget() is self.latency_view:
             self.latency_refresh_at = perf_counter()
             scroll = self.latency_view.verticalScrollBar().value()
-            self.latency_view.setPlainText(self.latency.report())
+            self.latency_view.setPlainText(self.latency.report(self.advance_input.samples))
             self.latency_view.verticalScrollBar().setValue(scroll)
 
     def refresh_subtitle(self):
@@ -474,10 +467,6 @@ class Panel(QWidget):
                         info.append("字幕样式异常")
                 if self.hotkeys.errors:
                     info.append("热键冲突 " + "、".join(self.hotkeys.errors))
-                if self.advance_input.error is not None:
-                    info.append(f"推进输入不可用 · Win32 {self.advance_input.error}")
-                elif self.advance_input.read_error is not None:
-                    info.append(f"推进输入读取失败 · Win32 {self.advance_input.read_error}")
             elif mode != 1:
                 ok = self.overlay.display(target, test_sentence(int(now - self.since)))
                 info.append("字幕样式正常，可见性需目视" if ok else "字幕样式异常")
@@ -542,7 +531,7 @@ class Panel(QWidget):
     def closeEvent(self, event):
         self.timer.stop()
         self.hotkeys.close()
-        self.advance_input.close()
+        self.advance_input.attach(False)
         self.overlay.close()
         self.worker.select(None)
         if self.listener:

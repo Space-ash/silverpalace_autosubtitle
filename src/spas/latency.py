@@ -104,12 +104,17 @@ class Latency:
         with self.lock:
             self.samples["warmup"].append({"模型预热": milliseconds})
 
-    def report(self):
+    def report(self, input_samples=0):
         with self.lock:
             samples = {kind: tuple(values) for kind, values in self.samples.items()}
             last = self.last
             advances, early = self.advances, self.early_submissions
-        lines = [f"推进输入 {advances} 次  ·  提前 OCR 提交 {early} 次", "", "最近一次上屏"]
+        lines = [
+            f"推进输入 {advances} 次  ·  提前 OCR 提交 {early} 次",
+            f"输入采样 {input_samples} 次",
+            "",
+            "最近一次上屏",
+        ]
         if last:
             lines.append("  ·  ".join(f"{name} {ms:.0f} ms" for name, ms in last.items()))
         else:
