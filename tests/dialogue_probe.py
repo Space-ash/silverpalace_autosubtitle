@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QApplication
 from spas.game import foreground
 from spas.overlay import Overlay
 from spas.pipeline import Listener
+from spas.resolver import Resolver
 from spas.worker import Session, Worker
 
 
@@ -117,6 +118,7 @@ def run(seconds, backend, resolver=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--seconds", type=int, default=24)
+    parser.add_argument("--english", action="store_true")
     parser.add_argument("--backend", type=int, default=2, choices=range(3))
     args = parser.parse_args()
-    run(args.seconds, args.backend)
+    run(args.seconds, args.backend, Resolver() if args.english else None)

@@ -1,4 +1,9 @@
-from .model import Line, normalize
+import re
+from dataclasses import replace
+
+from rapidfuzz import fuzz, process
+
+from .model import Line, Match, normalize
 
 SAMPLE = (
     Line("demo-1", "今晚的月亮很美。", "The moon is beautiful tonight."),
@@ -29,3 +34,80 @@ def lookup(zh, confidence, lines=SAMPLE, speaker="", player=""):
     if not row.en.strip() or ("{name}" in row.en and not player):
         return None, "英文缺失或占位符未知"
     return Line(row.id, row.zh, row.en.replace("{name}", player), row.speaker), "样本命中"
+
+
+def expand(text, player, gender):
+    if player:
+        text = text.replace("{PlayerName}", player).replace("{name}", player)
+    if gender in ("M", "F"):
+        text = re.sub(
+            r"<Gender M=\{([^}]*)\} F=\{([^}]*)\}>", lambda m: m[1 if gender == "M" else 2], text
+        )
+        text = re.sub(
+            r"\{PlayerGender\}\|gender\(([^,()]*),([^,()]*)(?:,[^()]*)?\)",
+            lambda m: m[1 if gender == "M" else 2],
+            text,
+        )
+    return text
+
+
+class Matcher:
+    def __init__(self, catalog, player="", gender=""):
+        self.catalog = catalog
+        self.player = player
+        self.gender = gender
+        self.templates = {}
+        for item in catalog.templates():
+            zh = expand(item.zh, player, gender)
+            if "{" not in zh and "<" not in zh:
+                self.templates.setdefault(normalize(zh), []).append(replace(item, zh=zh))
+
+    def resolve(self, text, confidence, speaker="", scene=None):
+        key = normalize(text)
+        if not key:
+            return Match("没有识别到文字", retry=True)
+        if not (0.80 <= confidence <= 1) or (len(key) < 5 and confidence < 0.94):
+            return Match("OCR 置信度不足", retry=True)
+        rows = self.catalog.find(key) + self.templates.get(key, [])
+        reason = "精确匹配"
+        score = 100.0
+        if not rows:
+            if len(key) < 8:
+                return Match("短句未精确命中", retry=True)
+            choices = process.extract(key, self.catalog.keys(), scorer=fuzz.ratio, limit=2)
+            if not choices:
+                return Match("无候选")
+            best, score, _ = choices[0]
+            if score < 89 or confidence < 0.86:
+                return Match("模糊匹配分数不足", score, retry=True)
+            if len(choices) > 1 and score - choices[1][1] < 5:
+                return Match("相似候选分差不足", score)
+            # Never complete an unfinished prefix or a fragment with a guessed ending.
+            if best.startswith(key) or best.endswith(key):
+                return Match("可能仍在逐字显示", score)
+            rows = self.catalog.find(best)
+            reason = "模糊匹配"
+        if not rows:
+            return Match("未命中", score)
+        if speaker and len({r.en for r in rows}) > 1:
+            named = [r for r in rows if normalize(r.speaker) == normalize(speaker)]
+            if named:
+                rows = named
+                reason += " · 说话人"
+            elif any(r.speaker for r in rows):
+                return Match("说话人与候选冲突", score)
+        if scene and len(rows) > 1:
+            local = [r for r in rows if r.scene == scene]
+            if local:
+                rows = local
+                reason += " · 场景"
+        if len({r.en for r in rows}) > 1:
+            return Match("同文异译，无法消歧", score)
+        line = rows[0]
+        en = expand(line.en, self.player, self.gender)
+        if not en.strip():
+            return Match("英文缺失", score)
+        if "{" in en or "<Gender" in en:
+            return Match("占位符未确定", score)
+        context = line.scene if len({r.scene for r in rows}) == 1 else ""
+        return Match(reason, score, replace(line, en=en), context)

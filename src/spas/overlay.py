@@ -3,10 +3,33 @@
 import win32con as wc
 import win32gui as gui
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QTextLayout, QTextOption
 from PySide6.QtWidgets import QWidget
 
 STYLES = wc.WS_EX_LAYERED | wc.WS_EX_TRANSPARENT | wc.WS_EX_TOOLWINDOW | 0x08000000
+
+
+def wrap_text(text, width, height):
+    """Measure actual glyphs, fitting two lines before resorting to path scaling."""
+    text = " ".join(text.split())
+    font = QFont("Segoe UI")
+    font.setWeight(QFont.DemiBold)
+    option = QTextOption()
+    option.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+    start = max(8, round(height * 34 / 94))
+    for px in range(start, 5, -1):
+        font.setPixelSize(px)
+        layout = QTextLayout(text, font)
+        layout.setTextOption(option)
+        layout.beginLayout()
+        lines = []
+        while (line := layout.createLine()).isValid():
+            line.setLineWidth(max(1, width - 12))
+            lines.append(text[line.textStart() : line.textStart() + line.textLength()].strip())
+        layout.endLayout()
+        if len(lines) <= 2 and len(lines) * px * 1.24 <= height - 4:
+            break
+    return font, lines
 
 
 class Overlay(QWidget):
@@ -55,14 +78,20 @@ class Overlay(QWidget):
         painter.setCompositionMode(QPainter.CompositionMode_Source)
         painter.fillRect(self.rect(), Qt.transparent)
         painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
-        font = QFont("Segoe UI")
-        font.setWeight(QFont.DemiBold)
-        font.setPixelSize(max(8, round(self.height() * 34 / 94)))
+        font, lines = wrap_text(self.text, self.width(), self.height())
         path = QPainterPath()
-        path.addText(0, 0, font, self.text)
+        for i, line in enumerate(lines):
+            row = QPainterPath()
+            row.addText(0, 0, font, line)
+            row.translate(-row.boundingRect().center().x(), i * font.pixelSize() * 1.24)
+            path.addPath(row)
         bounds = path.boundingRect()
         painter.translate(self.width() / 2, self.height() / 2)
-        scale = min(1, (self.width() - 8) / max(1, bounds.width()))
+        scale = min(
+            1,
+            (self.width() - 8) / max(1, bounds.width()),
+            (self.height() - 4) / max(1, bounds.height()),
+        )
         painter.scale(scale, scale)
         painter.translate(-bounds.center())
         painter.strokePath(
