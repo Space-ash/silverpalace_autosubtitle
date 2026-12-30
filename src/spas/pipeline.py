@@ -89,7 +89,6 @@ class Pipeline:
         self.gate = Gate()
         self.frame = None
         self.context = None
-        self.retired = None
         self.absence_since = None
         self.misses = 0
         self.state = State(
@@ -102,7 +101,6 @@ class Pipeline:
     def step(self, snap, now):
         if snap.session != self.session:
             self.reset(snap.session)
-        previous_result = self.state.result
         previous = self.gate.generation
         frame = (snap.sequence, snap.timestamp)
         ready = False
@@ -131,13 +129,6 @@ class Pipeline:
             self.absence_since = now
         elif now - self.absence_since >= 2:
             self.context = None
-        if (
-            previous_result
-            and previous_result.match
-            and previous_result.match.line
-            and not self.state.result
-        ):
-            self.retired = previous_result.match.line
         if self.job is not None and self.job.done():
             # A fast recognizer may finish before the next captured frame.
             # Only display after at least one subsequent observation agrees.
@@ -163,15 +154,8 @@ class Pipeline:
                 result = job.result()
                 hit = result.match
                 if hit and hit.line:
-                    if self.retired and (
-                        hit.line.id == self.retired.id or hit.line.en == self.retired.en
-                    ):
-                        # A successful OCR result for the retired line can
-                        # still be a fade-out or an unfinished transition.
-                        self.discarded += 1
-                        trace.debug("ocr_discard %s reason=retired", self.ticket.trace_id)
-                        self.update("已撤下的旧句，等待新对白")
-                        return self.state
+                    # Repeated dialogue is valid when the current generation is
+                    # stable and a newer frame still agrees with its OCR ticket.
                     trace.debug(
                         "ocr_accept %s confirmed_frame=%d text_id=%s",
                         result.ticket.trace_id,

@@ -73,7 +73,7 @@ def test_wrapped_left_aligned_second_line():
     assert len(region.lines) == 2 and region.lines[1][0] < 330
 
 
-def test_old_text_does_not_flash_back_after_fade():
+def test_repeated_dialogue_requires_fresh_stable_frames_after_blank():
     screen = Rect(0, 0, 2560, 1440)
     session = Session(Target(1, 2, screen, screen, screen, "test", 96), 2, 1)
     pool = Delayed()
@@ -84,32 +84,27 @@ def test_old_text_does_not_flash_back_after_fade():
         return flow.step(Snapshot(selection, n, timestamp=n * 0.2, image=image), n * 0.2)
 
     hit = Match("精确匹配", 100, Line("1", "旧句", "Old line."))
+    reading = Reading("旧句", 1)
     step(1, a)
     step(2, a)
-    pool.job.set_result(Result(flow.ticket, Reading("旧句", 1), hit, 1, 1))
+    first = flow.ticket
+    pool.job.set_result(Result(first, reading, hit, 1, 1))
     assert step(2, a).result is None
     assert step(3, a).result.match == hit
     assert not step(4, np.zeros_like(a)).result
-    # Old glyphs can return after the previous time-based cooldown.
-    step(12, a)
-    step(13, a)
-    pool.job.set_result(Result(flow.ticket, Reading("旧句", 1), hit, 1, 1))
-    assert step(14, a).result is None
-    assert step(15, sample_image("另一句")).result is None
-    assert flow.discarded == 1
-    # Even a long blank may have been a transient loss of the subtitle crop.
+    # A brief return of the glyphs produces no new result.
     blank = np.zeros_like(a)
-    assert step(16, blank).result is None
-    assert step(23, blank).result is None
-    step(24, a)
-    step(25, a)
-    pool.job.set_result(Result(flow.ticket, Reading("旧句", 1), hit, 1, 1))
-    assert step(26, a).result is None
-    restarted = replace(session, generation=2)
-    step(27, a, restarted)
-    step(28, a, restarted)
-    pool.job.set_result(Result(flow.ticket, Reading("旧句", 1), hit, 1, 1))
-    assert step(29, a, restarted).result.match == hit
+    assert step(5, a).result is None
+    assert step(6, blank).result is None
+    assert flow.ticket == first
+    # A repeat with its own stable OCR ticket and subsequent observation is valid.
+    assert step(7, a).result is None
+    assert step(8, a).result is None
+    repeat = flow.ticket
+    assert repeat.generation > first.generation and repeat.session == first.session
+    pool.job.set_result(Result(repeat, reading, hit, 1, 1))
+    assert step(8, a).result is None
+    assert step(9, a).result.ticket == repeat
 
 
 def test_skip_and_disappear_and_focus():
