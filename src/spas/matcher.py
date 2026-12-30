@@ -62,13 +62,28 @@ class Matcher:
             if "{" not in zh and "<" not in zh:
                 self.templates.setdefault(normalize(zh), []).append(replace(item, zh=zh))
 
-    def resolve(self, text, confidence, speaker="", scene=None):
+    def resolve(self, text, confidence, speaker="", scene=None, *, story=None):
         key = normalize(text)
         if not key:
             return Match("没有识别到文字", retry=True)
         if not (0.80 <= confidence <= 1) or (len(key) < 5 and confidence < 0.94):
             return Match("OCR 置信度不足", retry=True)
-        rows = self.catalog.find(key) + self.templates.get(key, [])
+        if story and any(
+            normalize(expand(option, self.player, self.gender)) == key for option in story.options
+        ):
+            return Match("等待选项后的对白", choice_visible=True)
+        branches = (
+            [
+                row
+                for row in story.branches
+                if normalize(expand(row.zh, self.player, self.gender)) == key
+            ]
+            if story
+            else []
+        )
+        if speaker:
+            branches = [row for row in branches if normalize(row.speaker) == normalize(speaker)]
+        rows = branches or (self.catalog.find(key) + self.templates.get(key, []))
         reason = "精确匹配"
         score = 100.0
         if not rows:
@@ -94,20 +109,31 @@ class Matcher:
             reason = "模糊匹配"
         if not rows:
             return Match("未命中", score)
-        if speaker and len({r.en for r in rows}) > 1:
+        needs_speaker = bool(branches or len({normalize(r.speaker) for r in rows}) > 1)
+        if speaker:
             named = [r for r in rows if normalize(r.speaker) == normalize(speaker)]
-            if named:
+            if named and len(rows) > 1:
                 rows = named
                 reason += " · 说话人"
-            elif any(r.speaker for r in rows):
+            elif not named and any(r.speaker for r in rows):
                 return Match("说话人与候选冲突", score)
-        if scene and len(rows) > 1:
-            local = [r for r in rows if r.scene == scene]
+        if branches:
+            reason += " · 分支首句"
+        if len(rows) > 1 and (story or scene):
+            local = [
+                r
+                for r in rows
+                if (
+                    r.position and r.position.scene_key == story.scene
+                    if story
+                    else r.scene == scene
+                )
+            ]
             if local:
                 rows = local
                 reason += " · 场景"
         if len({r.en for r in rows}) > 1:
-            return Match("同文异译，无法消歧", score, ambiguous=True)
+            return Match("同文异译，无法消歧", score, ambiguous=True, needs_speaker=needs_speaker)
         line = rows[0]
         en = expand(line.en, self.player, self.gender)
         if not en.strip():
@@ -115,4 +141,15 @@ class Matcher:
         if "{" in en or "<Gender" in en:
             return Match("占位符未确定", score)
         context = line.scene if len({r.scene for r in rows}) == 1 else ""
-        return Match(reason, score, replace(line, en=en), context)
+        positions = {row.position for row in rows}
+        position = line.position if len(positions) == 1 else None
+        scopes = {row.position.scene_key if row.position else None for row in rows}
+        return Match(
+            reason,
+            score,
+            replace(line, en=en, position=position),
+            context,
+            position=position,
+            needs_speaker=needs_speaker,
+            scene_key=next(iter(scopes)) if len(scopes) == 1 else None,
+        )

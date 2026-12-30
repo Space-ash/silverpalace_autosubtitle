@@ -1,0 +1,361 @@
+import json
+from concurrent.futures import Future
+from dataclasses import replace
+
+import numpy as np
+import pytest
+from PySide6.QtWidgets import QApplication
+from test_database import fixture, line
+from test_dialogue import strip
+from test_overlay import DOUBLE, pixels, rows
+
+from spas import overlay
+from spas.database import Library, build
+from spas.detection import VisualChange, locate
+from spas.geometry import Rect, Target
+from spas.latency import Latency
+from spas.model import Position
+from spas.pipeline import VERIFY_SECONDS, Pipeline, Result
+from spas.reading import Reading
+from spas.resolver import Resolver
+from spas.story_graph import Kind
+from spas.worker import BURST_GAP, BURST_SECONDS, Session, Snapshot, Worker
+
+TEXT = (
+    "沿着河岸一直往前走就能看见老木桥还有那座很高的钟楼",
+    "把那封信送给河边的守夜人",
+    "我们明天在茶馆见面",
+    "窗边的灯笼还在发亮",
+    "选择沿河的小路",
+)
+EN = (
+    DOUBLE,
+    "Give the letter to the guard.",
+    "See you at the tea house tomorrow.",
+    "The lantern by the window is still lit.",
+    "Take the path along the river.",
+)
+
+
+class Recognition:
+    def submit(self, _, ticket, image, region, resolve, context, enhanced):
+        self.context = context
+        self.future = Future()
+        return self.future
+
+
+class Run:
+    def __init__(self, tmp_path, predict=True, blocks=None, other=()):
+        data = fixture()
+        data["speakers"]["2"] = {"zh": "阿星"}
+        data["texts"] = {
+            str(i): {"zh": zh, "en": en}
+            for i, (zh, en) in enumerate(zip(TEXT, EN, strict=True), start=1)
+        }
+        scenes = data["tasks"]["1"]["scenarios"]
+        scenes[0]["blocks"] = blocks or [line(i, i) for i in range(1, 5)]
+        for index, scene in enumerate(other, start=2):
+            data["tasks"][str(index)] = {"scenarios": [{"id": 10, "blocks": scene}]}
+        source = tmp_path / "fixture.json"
+        self.path = tmp_path / "dialogue.sqlite3"
+        source.write_text(json.dumps(data), encoding="utf-8")
+        build(source, self.path)
+        self.resolver = Resolver(self.path)
+        self.pool = Recognition()
+        self.latency = Latency()
+        self.flow = Pipeline(self.pool, self.resolver, self.latency, predict=predict)
+        rect = Rect(0, 0, 2560, 1440)
+        self.session = Session(Target(1, 2, rect, rect, rect, "fixture", 96), 2, 1)
+        self.frames = (
+            strip(text=TEXT[0][:23], second=TEXT[0][23:]),
+            *(strip(text=text) for text in TEXT[1:]),
+        )
+        self.index = 0
+        self.snap = None
+
+    def frame(self, n, time=None, *, stream=1):
+        self.index += 1
+        stamp = self.index / 10 if time is None else time
+        self.snap = Snapshot(
+            self.session,
+            self.index,
+            timestamp=stamp,
+            captured_at=stamp,
+            image=self.frames[n] if n is not None else None,
+            stream=stream,
+        )
+        return self.flow.step(self.snap, stamp)
+
+    def ocr(self, n, confidence=0.99, speaker=""):
+        reading = Reading(TEXT[n], confidence, speaker)
+        hit = self.resolver(reading, self.pool.context)
+        scene = self.resolver.load_scene(hit.position) if hit.position else None
+        ticket = self.flow.ticket
+        result = Result(ticket, reading, hit, 40, 1, ticket.timing, scene=scene)
+        self.pool.future.set_result(result)
+        return hit
+
+    def initial(self):
+        assert self.frame(0).result is None
+        assert self.frame(0).result is None
+        self.ocr(0)
+        state = self.frame(0)
+        assert state.result.match.line.en == EN[0]
+        return state
+
+
+@pytest.fixture
+def run(tmp_path):
+    fixture = Run(tmp_path)
+    try:
+        yield fixture
+    finally:
+        fixture.resolver.close()
+
+
+def test_consecutive_predictions_keep_confirmed_pixels_and_replace_wrapped_frame(run, monkeypatch):
+    loads = []
+    load_scene = Library.load_scene
+
+    def record_load(library, task, scene):
+        loads.append((task, scene))
+        return load_scene(library, task, scene)
+
+    monkeypatch.setattr(Library, "load_scene", record_load)
+    qt = QApplication.instance() or QApplication([])
+    layer = overlay.Overlay()
+    layer.hwnd = 1
+    monkeypatch.setattr(layer, "isVisible", lambda: True)
+    monkeypatch.setattr(overlay.gui, "GetWindowLong", lambda *_: overlay.STYLES)
+    submits = []
+    monkeypatch.setattr(
+        overlay, "submit_frame", lambda _, box, frame: submits.append(bytes(frame.constBits()))
+    )
+
+    def display(result):
+        return layer.display(run.session.target, result.match.line.en, ticket=result.display_ticket)
+
+    initial = run.initial()
+    assert initial.story.confirmed.position.path == "0" and initial.story.next_kind == Kind.LINEAR
+    assert display(initial.result)
+    assert run.frame(1).result is None
+    predicted = run.frame(1).result
+    assert predicted.source == "prediction" and predicted.match.line.en == EN[1]
+    assert run.flow.state.story.confirmed.position.path == "0"
+    assert run.flow.state.story.predicted.position.path == "1"
+    assert display(predicted)
+    run.ocr(1)
+    verified = run.frame(1).result
+    assert verified.source == "verified" and verified.display_ticket == predicted.ticket
+    assert run.flow.state.story.confirmed.position.path == "1"
+    assert display(verified) and len(submits) == 2
+    assert rows(run.session.target, submits[0]) == 2
+    assert rows(run.session.target, submits[1]) == 1
+    assert submits[1] == pixels(run.session.target, EN[1])
+    assert run.frame(2).result is None
+    predicted = run.frame(2).result
+    assert predicted.source == "prediction" and predicted.match.line.en == EN[2]
+    run.ocr(2)
+    assert run.frame(2).result.source == "verified"
+    assert run.latency.predictions == {"eligible": 2, "attempted": 2, "correct": 2}
+    assert len(run.latency.samples["confirmation"]) == 2
+    assert loads == [("1", "10")]
+    qt.processEvents()
+
+
+def test_skipped_line_is_corrected_in_place_and_relocated(tmp_path):
+    run = Run(tmp_path, blocks=[line(1, 1), line(2, 2), line(3, 3)], other=[[line(1, 4)]])
+    try:
+        run.initial()
+        assert run.frame(3).result is None
+        predicted = run.frame(3).result
+        assert predicted.match.line.en == EN[1]
+        run.ocr(3)
+        corrected = run.frame(3)
+        assert corrected.result.source == "correction" and corrected.result.match.line.en == EN[3]
+        assert corrected.story.confirmed.position == Position("2", "10", "0")
+        assert corrected.story.predicted is None and corrected.story.next_kind == Kind.END
+        run.latency.prediction_removed(predicted.ticket, 0.51, 0.615)
+        assert run.latency.samples["wrong_visible"][0]["可见时长"] == pytest.approx(105)
+    finally:
+        run.resolver.close()
+
+
+def test_rapid_changes_cancel_pending_instead_of_advancing_twice(run):
+    run.initial()
+    assert run.frame(1).result is None
+    predicted = run.frame(1).result
+    assert predicted.source == "prediction"
+    assert run.frame(2).result is None
+    run.ocr(1)
+    assert run.frame(2).result is None
+    assert run.flow.discarded == 1 and run.flow.tracker.predicted_node is None
+    run.ocr(2)
+    restored = run.frame(2)
+    assert restored.result.source == "ocr" and restored.story.confirmed.position.path == "2"
+    assert run.latency.predictions["attempted"] == run.latency.predictions["unverified"] == 1
+
+
+@pytest.mark.parametrize("focus_lost", [False, True])
+def test_restart_or_focus_loss_invalidates_old_results(run, focus_lost):
+    run.initial()
+    run.frame(1)
+    assert run.frame(1).result.source == "prediction"
+    if focus_lost:
+        run.session = replace(run.session, generation=2)
+    assert run.frame(0, stream=2).result is None
+    run.ocr(1)
+    state = run.frame(0, stream=2)
+    assert state.result is None and state.story.confirmed is None
+    assert run.flow.discarded == 1
+    assert run.latency.predictions["unverified"] == 1
+
+
+def test_timeout_clears_prediction_and_falls_back_to_regular_ocr(run):
+    run.initial()
+    run.frame(1)
+    predicted = run.frame(1).result
+    run.ocr(1, 0.7)
+    assert run.frame(1).result is predicted  # One attempt on a stable, enhanced crop.
+    run.ocr(1, 0.7)
+    assert run.frame(1).result is predicted
+    state = run.flow.step(run.snap, 0.5 + VERIFY_SECONDS + 0.01)
+    assert not state.result and state.story.confirmed is None
+    assert run.latency.predictions["unverified"] == 1
+    if run.flow.job is None:
+        run.frame(1, 1.42)
+    run.ocr(1)
+    state = run.frame(1, 1.50)
+    assert state.result.source == "ocr" and state.story.confirmed.position.path == "1"
+
+
+def test_old_reading_cannot_replace_prediction_before_turn_is_revalidated(run):
+    run.initial()
+    run.frame(1)
+    predicted = run.frame(1).result
+    run.ocr(0)
+    assert run.frame(1).result is predicted
+    assert not run.frame(0).result
+    assert run.latency.predictions["corrected"] == 0
+
+
+@pytest.mark.parametrize("many", [False, True])
+def test_choice_waits_even_for_one_option_and_resolves_branch_first(tmp_path, many):
+    options = [{"node": 5, "text_id": 5, "blocks": [line(2, 2)]}]
+    if many:
+        options.append({"node": 6, "text_id": 5, "blocks": [line(3, 3)]})
+    blocks = [line(1, 1), {"kind": "choice_group", "node": 2006, "options": options}, line(4, 4)]
+    run = Run(tmp_path, blocks=blocks, other=[[line(1, 2)]])
+    try:
+        assert run.initial().story.next_kind == Kind.CHOICE
+        assert not run.frame(4).result
+        assert not run.frame(4).result
+        assert run.ocr(4).choice_visible
+        assert run.frame(4).result.match.line is None
+        chosen = 2 if many else 1
+        assert not run.frame(chosen).result
+        assert not run.frame(chosen).result
+        assert "分支首句" in run.ocr(chosen).reason
+        state = run.frame(chosen)
+        assert state.result.source == "ocr" and state.result.match.line.en == EN[chosen]
+        assert state.story.confirmed.position.task == "1"
+        assert state.story.next_kind == Kind.MERGE
+        assert not run.latency.predictions["attempted"]
+    finally:
+        run.resolver.close()
+
+
+def test_same_text_at_different_positions_needs_speaker_or_ocr_only(tmp_path):
+    run = Run(tmp_path, blocks=[line(1, 1), line(2, 2)], other=[[line(1, 1, speaker=2)]])
+    try:
+        assert run.initial().story.confirmed is None
+        match = run.resolver(Reading(TEXT[0], 0.99))
+        assert match.line.en == EN[0] and match.position is None and match.needs_speaker
+        named = run.resolver(Reading(TEXT[0], 0.99, "阿星"))
+        assert named.position == Position("2", "10", "0")
+        assert not run.frame(1).result and not run.frame(1).result
+        assert not run.latency.predictions["eligible"]
+    finally:
+        run.resolver.close()
+
+
+def test_condition_and_cycle_return_to_ocr_before_resuming(tmp_path):
+    blocks = [
+        line(1, 1),
+        {
+            "kind": "var_branch",
+            "node": 3,
+            "branches": [
+                {
+                    "node": 4,
+                    "cond": "flag",
+                    "blocks": [line(2, 2), {"kind": "cycle_back", "target_node": 1}],
+                }
+            ],
+        },
+    ]
+    run = Run(tmp_path, blocks=blocks)
+    try:
+        assert run.initial().story.next_kind == Kind.CONDITION
+        assert not run.frame(1).result and not run.frame(1).result
+        assert run.ocr(1).position == Position("1", "10", "1/0/0")
+        state = run.frame(1)
+        assert state.result.source == "ocr" and state.story.next_kind == Kind.LOOP
+        assert not run.frame(0).result and not run.frame(0).result
+        assert run.ocr(0).position == Position("1", "10", "0")
+        state = run.frame(0)
+        assert state.result.source == "ocr" and state.story.next_kind == Kind.CONDITION
+        assert not run.latency.predictions["attempted"]
+    finally:
+        run.resolver.close()
+
+
+def test_visual_burst_is_bounded_and_does_not_cross_sessions(run):
+    worker = Worker()
+    worker.select(run.session)
+    assert worker.visual_burst(run.session, 1.0)
+    assert worker.burst_until == pytest.approx(1.0 + BURST_SECONDS)
+    assert not worker.visual_burst(run.session, 1.0 + BURST_SECONDS + BURST_GAP / 2)
+    assert worker.visual_burst(run.session, 1.01 + BURST_SECONDS + BURST_GAP)
+    next_session = replace(run.session, generation=2)
+    worker.select(next_session)
+    assert worker.burst_until == 0 and not worker.visual_burst(run.session, 2.0)
+    assert worker.visual_burst(next_session, 2.0)
+
+
+def test_prediction_toggle_preserves_early_ocr_and_counts_eligible_turns(tmp_path):
+    run = Run(tmp_path, predict=False)
+    try:
+        run.initial()
+        assert not run.frame(1).result and not run.frame(1).result
+        assert run.flow.ticket.timing.early_source == "visual"
+        run.ocr(1)
+        assert run.frame(1).result.source == "ocr"
+        assert run.latency.predictions == {"eligible": 1}
+    finally:
+        run.resolver.close()
+
+
+def test_fades_jitter_background_and_animated_outlines_do_not_trigger():
+    old = strip(text=TEXT[1])
+    new = strip(text=TEXT[2])
+    drift = old.copy()
+    drift[np.all(drift == (71, 51, 35), axis=-1)] = (55, 40, 51)
+    shifted = np.roll(old, 2, axis=1)
+    fade = (old.astype(np.float32) * 0.75).astype(np.uint8)
+    change = VisualChange()
+    change.anchor(locate(old))
+    for index, frame in enumerate((old, drift, shifted, fade, None, old), start=1):
+        assert change.observe(locate(frame) if frame is not None else None, index / 10) == (
+            False,
+            None,
+        )
+    assert change.observe(locate(new), 0.7) == (True, None)
+    assert change.observe(locate(old), 0.72) == (False, None)
+    assert change.observe(locate(new), 0.8) == (False, None)
+    assert change.observe(locate(new), 0.9) == (False, None)
+    change.anchor(locate(old))
+    assert change.observe(locate(new), 1.0) == (True, None)
+    assert change.observe(locate(new), 1.02) == (False, None)
+    assert change.observe(locate(new), 1.08) == (False, 1.0)
+    assert change.observe(locate(new), 1.2) == (False, None)

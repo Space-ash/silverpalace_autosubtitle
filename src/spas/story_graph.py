@@ -126,6 +126,7 @@ class Compiler:
         if not isinstance(blocks, list) or depth > 48:
             raise ValueError("剧情块格式错误或嵌套过深")
         previous = None
+        can_exit = True
         for index, block in enumerate(blocks):
             path = f"{prefix}{index}"
             kind = block["kind"]
@@ -138,7 +139,10 @@ class Compiler:
             elif kind in ("choice_group", "var_branch"):
                 exits = self.routes(block, kind, path, node, exits, depth)
             elif kind == "cycle_back":
-                label = identifier(block["target_node"])
+                try:
+                    label = identifier(block.get("target_node"))
+                except ValueError:
+                    label = None
                 ordinal = self.add(path, Kind.LOOP, incoming=exits, details={"target_node": label})
                 self.loops.append((path, ordinal, label))
                 self.add_branch(path, kind, target=label)
@@ -146,8 +150,9 @@ class Compiler:
             else:
                 self.add(path, Kind.UNKNOWN, node, exits, {"kind": kind})
                 exits = ()
+            can_exit = can_exit and bool(exits)
             previous = kind
-        return exits
+        return exits if can_exit else ()
 
     def add_line(self, block, path, node, incoming):
         text_id = identifier(block["text_id"])
@@ -206,6 +211,8 @@ class Compiler:
         return (merge,)
 
     def add_branch(self, path, kind, node=None, target=None, text_id=None, condition=None):
+        if condition is not None and not isinstance(condition, str):
+            condition = json.dumps(condition, ensure_ascii=False)
         self.db.execute(
             "INSERT INTO branches VALUES (?,?,?,?,?,?,?,?)",
             (*self.base, path, kind, node, target, text_id, condition),

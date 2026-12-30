@@ -94,7 +94,7 @@ def test_story_edges_and_positions_preserve_block_order(tmp_path):
         assert scene["2/0/0"].successors == ("2/merge",)
         assert scene["9"].successors == ("10",)
         assert scene["12"].kind == Kind.UNKNOWN and not scene["12"].successors
-        assert scene["13"].successors == ("end",) and scene["end"].kind == Kind.END
+        assert not scene["13"].successors and scene["end"].kind == Kind.END
         assert list(scene).index("9") < list(scene).index("10")
         assert {line.position.path for line in library.find("今晚的月亮很美")} == {
             "0",

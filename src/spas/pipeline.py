@@ -2,18 +2,21 @@
 
 import logging
 from concurrent.futures import ThreadPoolExecutor, wait
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from threading import Event, Thread
 from time import perf_counter
 
-from .detection import STABLE_SECONDS, Gate, locate
+from .detection import STABLE_SECONDS, Gate, VisualChange, locate
+from .dialogue_tracker import DialogueTracker, StoryStatus, reliable
 from .latency import EarlySource, Timing
-from .model import Match
+from .matcher import expand
+from .model import Match, normalize
 from .ocr import engine, warmup
 from .reading import Reading, read_region
 from .worker import Session, Snapshot
 
 trace = logging.getLogger("spas.subtitle.pipeline")
+VERIFY_SECONDS = 0.9
 
 
 @dataclass(frozen=True)
@@ -23,6 +26,7 @@ class Ticket:
     sequence: int
     timestamp: float
     timing: Timing | None = None
+    stream: int = 0
 
     @property
     def trace_id(self):
@@ -39,6 +43,13 @@ class Result:
     ocr_ms: float
     match_ms: float
     timing: Timing | None = None
+    source: str = "ocr"
+    presentation: Ticket | None = None
+    scene: dict | None = None
+
+    @property
+    def display_ticket(self):
+        return self.presentation or self.ticket
 
 
 @dataclass(frozen=True)
@@ -50,6 +61,8 @@ class State:
     discarded: int = 0
     observed_at: float = 0
     has_dialogue: bool = False
+    stream: int = 0
+    story: StoryStatus = field(default_factory=StoryStatus)
 
 
 def evaluate(ticket, image, region, resolve, context, retry):
@@ -60,7 +73,7 @@ def evaluate(ticket, image, region, resolve, context, retry):
     recognized = middle
     match = resolve(reading, context) if resolve else None
     ocr = middle - start
-    if region.speaker and match and (match.ambiguous or "场景" in match.reason):
+    if region.speaker and match and (match.ambiguous or match.needs_speaker):
         # Read the name only when it can change the outcome.
         before = perf_counter()
         name = read_region(image, replace(region, lines=(region.speaker,), speaker=None))
@@ -69,6 +82,10 @@ def evaluate(ticket, image, region, resolve, context, retry):
         if name.confidence >= 0.9:
             reading = replace(reading, speaker=name.text)
             match = resolve(reading, context)
+    loader = getattr(resolve, "load_scene", None)
+    scene = (
+        loader(match.position) if loader and reliable(match, reading) and match.position else None
+    )
     end = perf_counter()
     ocr_ms, match_ms = ocr * 1000, (end - start - ocr) * 1000
     timing = ticket.timing
@@ -82,7 +99,7 @@ def evaluate(ticket, image, region, resolve, context, retry):
             match_ms=match_ms,
             cold=cold,
         )
-    result = Result(ticket, reading, match, ocr_ms, match_ms, timing)
+    result = Result(ticket, reading, match, ocr_ms, match_ms, timing, scene=scene)
     trace.debug(
         "ocr_result %s confidence=%.3f speaker=%r text=%r text_id=%s match=%r",
         ticket.trace_id,
@@ -96,33 +113,43 @@ def evaluate(ticket, image, region, resolve, context, retry):
 
 
 class Pipeline:
-    def __init__(self, pool, resolve=None, latency=None, wake=None):
+    def __init__(self, pool, resolve=None, latency=None, wake=None, *, predict=False, burst=None):
         self.pool = pool
         self.resolve = resolve
         self.latency = latency
         self.wake = wake
+        self.predict = predict
+        self.burst = burst
+        self.tracker = DialogueTracker(
+            getattr(resolve, "player", ""), getattr(resolve, "gender", "")
+        )
+        self.pending = None
         self.job = None
         self.ticket = None
         self.discarded = 0
-        self.reset(None)
+        self.reset(None, 0, 0)
 
-    def reset(self, session):
+    def reset(self, session, stream, now):
+        self.finish_prediction("unverified", now)
+        self.tracker.invalidate()
         trace.debug("session session=%s", session.generation if session else "-")
         self.session = session
+        self.stream = stream
         self.gate = Gate()
+        self.visual = VisualChange()
         self.frame = None
         self.region = None
         self.changed_at = self.detected_at = None
         self.outline_at = None
         self.stable_job_generation = None
         self.confirmed_at = None
-        self.confirmations = 0
         self.speculated_generation = None
-        self.context = None
         self.absence_since = None
-        self.misses = 0
         self.state = State(
-            session, status="等待画面" if session else "已暂停", discarded=self.discarded
+            session,
+            status="等待画面" if session else "已暂停",
+            discarded=self.discarded,
+            stream=stream,
         )
 
     def update(self, status, result=None):
@@ -133,22 +160,35 @@ class Pipeline:
             result,
             self.discarded,
             has_dialogue=self.gate.reference is not None,
+            stream=self.stream,
+            story=self.tracker.status(),
         )
 
     def step(self, snap, now, *, can_submit=True):
-        if snap.session != self.session:
-            self.reset(snap.session)
+        if (snap.session, snap.stream) != (self.session, self.stream):
+            self.reset(snap.session, snap.stream, now)
         previous = self.gate.generation
         frame = (snap.sequence, snap.timestamp)
-        ready = False
+        visual_change = None
         if snap.image is None or not self.session or now - snap.timestamp > 2:
             self.frame = self.region = None
             self.gate.observe(None, now)
+            self.finish_prediction("unverified", now)
+            self.tracker.invalidate()
+            self.visual.anchor(None)
             self.update(snap.status)
         elif frame != self.frame:
             self.frame = frame
             self.region = locate(snap.image, self.session.target.client.h / 1440)
-            ready = self.gate.observe(self.region, snap.timestamp)
+            self.gate.observe(self.region, snap.timestamp)
+            if self.pending and previous != self.gate.generation:
+                self.finish_prediction("unverified", now)
+                self.tracker.invalidate()
+            if self.visual.reference is not self.gate.reference:
+                captured_at = snap.captured_at if snap.captured_at is not None else snap.timestamp
+                burst, visual_change = self.visual.observe(self.region, captured_at)
+                if burst and self.burst:
+                    self.burst(self.session, now)
             if self.region is None:
                 self.update("未检测到居中对白")
             elif previous != self.gate.generation:
@@ -162,16 +202,15 @@ class Pipeline:
             elif (
                 self.job is not None
                 and self.confirmed_at is None
-                and self.ticket.session == self.session
-                and self.ticket.generation == self.gate.generation
+                and self.current_ticket()
+                and snap.sequence > self.ticket.sequence
                 and snap.timestamp > self.ticket.timestamp
+                and (
+                    not self.ticket.timing.speculative
+                    or snap.timestamp >= self.gate.stable_since + STABLE_SECONDS
+                )
             ):
-                self.confirmations += 1
-                if not self.ticket.timing.speculative or (
-                    self.confirmations >= 1
-                    and snap.timestamp >= self.gate.stable_since + STABLE_SECONDS
-                ):
-                    self.confirmed_at = perf_counter()
+                self.confirmed_at = perf_counter()
         if previous != self.gate.generation:
             trace.debug(
                 "generation session=%s generation=%d frame=%d region=%s",
@@ -185,15 +224,22 @@ class Pipeline:
         elif self.absence_since is None:
             self.absence_since = now
         elif now - self.absence_since >= 2:
-            self.context = None
+            context = self.tracker.context
+            if not (context and (context.branches or context.options)):
+                self.tracker.invalidate()
+                self.visual.anchor(None)
+                self.update(self.state.status)
         if self.gate.reference is None:
             self.changed_at = self.detected_at = None
+        if self.pending and now >= self.pending[1]:
+            self.finish_prediction("unverified", now)
+            self.tracker.invalidate()
+            self.gate.retry_without_speculation()
+            self.update("预测验证超时 · 等待 OCR")
+        if visual_change is not None:
+            self.try_prediction(snap, now, visual_change)
         if self.job is not None and self.job.done():
-            current = (
-                self.ticket.session == self.session
-                and self.ticket.generation == self.gate.generation
-                and self.gate.reference is not None
-            )
+            current = self.current_ticket()
             # The recognition worker can finish before the required later captures.
             if current and self.confirmed_at is None:
                 return self.state
@@ -204,46 +250,38 @@ class Pipeline:
             if timing is not None:
                 timing = replace(timing, confirmed_at=self.confirmed_at)
             self.confirmed_at = None
-            if not current:
+            if not current or snap.sequence <= self.ticket.sequence:
                 self.discarded += 1
                 trace.debug("ocr_discard %s reason=obsolete", self.ticket.trace_id)
                 self.record_discard(timing, "obsolete")
                 self.update(self.state.status, self.state.result)
             elif self.ticket.timing.speculative and (
-                error or not result.match or not result.match.line or result.match.score < 100
+                error
+                or not result.match
+                or (
+                    not result.match.choice_visible
+                    and (not result.match.line or result.match.score < 100)
+                )
             ):
                 self.record_discard(timing, "speculation_unconfirmed_by_ocr")
                 self.discarded += 1
                 self.gate.retry_without_speculation()
-                self.update("使用稳定画面重识别")
+                self.update("使用稳定画面重识别", self.state.result if self.pending else None)
             elif error:
                 self.record_discard(timing, "error")
-                self.update("识别失败 · " + type(error).__name__)
+                self.update(
+                    "识别失败 · " + type(error).__name__,
+                    self.state.result if self.pending else None,
+                )
                 self.gate.retry(now)
+            elif self.pending and not self.verifies_new_line(result):
+                self.record_discard(timing, "prediction_needs_retry")
+                self.gate.retry(now)
+                self.update("预测待验证 · 等待清晰 OCR", self.state.result)
             else:
-                result = replace(result, timing=timing)
-                hit = result.match
-                if hit and hit.line:
-                    # Repeated dialogue is valid when the current generation is
-                    # stable and a newer frame still agrees with its OCR ticket.
-                    trace.debug(
-                        "ocr_accept %s confirmed_frame=%d text_id=%s",
-                        result.ticket.trace_id,
-                        snap.sequence,
-                        hit.line.id,
-                    )
-                    self.context = hit.scene
-                    self.misses = 0
-                    self.changed_at = self.detected_at = None
-                else:
-                    self.record_discard(timing, "unmatched")
-                    self.misses += 1
-                    if self.misses >= 2:
-                        self.context = None
-                    if (hit and hit.retry) or (not hit and result.reading.confidence < 0.85):
-                        self.gate.retry(now)
-                self.update(hit.reason if hit else "已识别", result)
+                self.accept(replace(result, timing=timing), snap, now)
         early_source = None
+        ready = False
         if self.session:
             ready = self.gate.ready(snap.timestamp)
             if (
@@ -256,6 +294,14 @@ class Pipeline:
         if (ready or early_source) and can_submit and self.job is None:
             self.submit(snap, early_source)
         return self.state
+
+    def current_ticket(self):
+        return (
+            self.ticket.session == self.session
+            and self.ticket.stream == self.stream
+            and self.ticket.generation == self.gate.generation
+            and self.gate.reference is not None
+        )
 
     def submit(self, snap, early_source: EarlySource | None):
         enhanced = self.gate.attempts > 0
@@ -271,13 +317,12 @@ class Pipeline:
             outline_at=self.outline_at,
         )
         self.ticket = Ticket(
-            self.session, self.gate.generation, snap.sequence, snap.timestamp, timing
+            self.session, self.gate.generation, snap.sequence, snap.timestamp, timing, self.stream
         )
         trace.debug(
             "ocr_request %s attempt=%d early=%s", self.ticket.trace_id, timing.attempt, early_source
         )
         self.confirmed_at = None
-        self.confirmations = 0
         if early_source:
             self.speculated_generation = self.gate.generation
             if self.latency is not None:
@@ -285,18 +330,106 @@ class Pipeline:
         else:
             self.stable_job_generation = self.gate.generation
         self.gate.sent()
-        self.update("识别中 · 等待后续画面确认" if early_source else "识别中")
+        self.update(
+            "识别中 · 等待后续画面确认" if early_source else "识别中",
+            self.state.result if self.pending else None,
+        )
         self.job = self.pool.submit(
             evaluate,
             self.ticket,
             snap.image,
             self.region,
             self.resolve,
-            self.context,
+            self.tracker.context,
             enhanced,
         )
         if self.wake is not None:
             self.job.add_done_callback(lambda _: self.wake())
+
+    def try_prediction(self, snap, now, changed_at):
+        following = self.tracker.eligible()
+        if not following:
+            return
+        if self.latency:
+            self.latency.prediction_eligible()
+        if not self.predict or (self.job and self.job.done() and self.confirmed_at is not None):
+            return
+        timing = Timing(
+            changed_at,
+            self.detected_at or now,
+            snap.timestamp,
+            now,
+            read_ms=snap.read_ms,
+            outline_at=self.outline_at,
+        )
+        ticket = Ticket(
+            self.session, self.gate.generation, snap.sequence, snap.timestamp, timing, self.stream
+        )
+        self.pending = (ticket, now + VERIFY_SECONDS)
+        self.tracker.predicted_node = following
+        if self.latency:
+            self.latency.prediction_started()
+        hit = Match("单线预测 · 待 OCR 验证", line=following.line, position=following.position)
+        result = Result(ticket, Reading("", 0), hit, 0, 0, timing, source="prediction")
+        trace.debug("prediction %s position=%s", ticket.trace_id, following.position)
+        self.update(hit.reason, result)
+
+    def finish_prediction(self, outcome, now):
+        if self.pending:
+            ticket, _ = self.pending
+            self.pending = None
+            self.tracker.predicted_node = None
+            trace.debug("prediction_%s %s", outcome, ticket.trace_id)
+            if self.latency:
+                self.latency.prediction_finished(ticket, outcome, now)
+
+    def verifies_new_line(self, result):
+        if not reliable(result.match, result.reading):
+            return False
+        previous = self.tracker.confirmed_node.line
+        old_zh = normalize(expand(previous.zh, self.tracker.player, self.tracker.gender))
+        return normalize(result.reading.text) != old_zh
+
+    def accept(self, result, snap, now):
+        hit = result.match
+        if hit and hit.line:
+            if self.pending:
+                ticket, _ = self.pending
+                expected = self.tracker.predicted_node.line
+                correct = (
+                    normalize(expected.zh) == normalize(result.reading.text)
+                    and expected.en == hit.line.en
+                )
+                self.finish_prediction("correct" if correct else "corrected", now)
+                result = replace(
+                    result,
+                    source="verified" if correct else "correction",
+                    presentation=ticket if correct else None,
+                )
+            trusted = reliable(hit, result.reading)
+            self.tracker.confirm(
+                hit.position if trusted else None,
+                result.scene or {},
+                hit.scene_key if trusted else None,
+            )
+            self.visual.anchor(self.gate.reference)
+            self.changed_at = self.detected_at = None
+            trace.debug(
+                "ocr_accept %s confirmed_frame=%d text_id=%s",
+                result.ticket.trace_id,
+                snap.sequence,
+                hit.line.id,
+            )
+        else:
+            if not (
+                self.tracker.context
+                and (self.tracker.context.options or self.tracker.context.branches)
+            ):
+                self.tracker.invalidate()
+            self.record_discard(result.timing, "unmatched")
+            if (hit and hit.retry) or (not hit and result.reading.confidence < 0.85):
+                self.gate.retry(now)
+        self.update(hit.reason if hit else "已识别", result)
 
     def record_discard(self, timing, reason):
         if timing is not None and self.latency is not None:
@@ -306,12 +439,13 @@ class Pipeline:
 
 
 class Listener(Thread):
-    def __init__(self, worker, resolve=None, latency=None, *, notify=None):
+    def __init__(self, worker, resolve=None, latency=None, *, notify=None, predict=False):
         super().__init__(name="dialogue")
         self.worker = worker
         self.resolve = resolve
         self.latency = latency
         self.notify = notify
+        self.predict = predict
         self.stop_event = Event()
         self.latest = State()
 
@@ -328,7 +462,14 @@ class Listener(Thread):
     def run(self):
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="ocr") as pool:
             wakeup = self.worker.frame_ready
-            flow = Pipeline(pool, self.resolve, self.latency, wakeup.set)
+            flow = Pipeline(
+                pool,
+                self.resolve,
+                self.latency,
+                wakeup.set,
+                predict=self.predict,
+                burst=self.worker.visual_burst,
+            )
             warming = pool.submit(self.warm_model)
             warming.add_done_callback(lambda _: wakeup.set())
             last_notice = None
@@ -342,14 +483,20 @@ class Listener(Thread):
                     self.latest = state
                 if self.notify is not None:
                     published = self.latest
-                    notice = (published.session, published.generation, published.result)
+                    notice = (
+                        published.session,
+                        published.stream,
+                        published.generation,
+                        published.result,
+                    )
                     if last_notice != notice:
                         last_notice = notice
                         self.notify()
-                wakeup.wait(0.25)
+                timeout = max(0, flow.pending[1] - perf_counter()) if flow.pending else 0.25
+                wakeup.wait(min(0.25, timeout))
             if flow.job is not None:
                 wait((flow.job,))
-                flow.step(Snapshot(), perf_counter(), can_submit=False)
+            flow.step(Snapshot(), perf_counter(), can_submit=False)
             if self.resolve is not None:
                 pool.submit(self.resolve.close).result()
 

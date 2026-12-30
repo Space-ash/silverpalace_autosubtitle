@@ -1,4 +1,4 @@
-"""Offline comparison of scheduling and CPU OCR using synthetic dialogue."""
+"""Offline comparison of visual prediction, OCR, and capture cadence."""
 
 import argparse
 from concurrent.futures import Future
@@ -12,11 +12,12 @@ from spas import pipeline
 from spas.detection import locate
 from spas.geometry import Rect, Target
 from spas.latency import percentiles
-from spas.model import Line, Match
+from spas.model import Line, Match, Position
 from spas.ocr import warmup
 from spas.pipeline import Pipeline, Result
 from spas.reading import Reading, read_region
-from spas.worker import BASE_INTERVAL, Session, Snapshot
+from spas.story_graph import Kind, StoryNode
+from spas.worker import BASE_INTERVAL, BURST_INTERVAL, BURST_SECONDS, Session, Snapshot
 
 TEXTS = (
     "河对岸的茶馆今天早上还开着门。",
@@ -35,12 +36,25 @@ class TimedOCR:
         self.ocr_ms = ocr_ms
         self.now = 0
         self.pending = None
+        self.scene = {}
+        for index, text in enumerate(TEXTS):
+            key = str(index)
+            position = Position("bench", "1", key)
+            self.scene[key] = StoryNode(
+                position,
+                Kind.LINEAR,
+                key,
+                Line(key, text, f"Fixture {index}", position=position),
+                ("1",) if index == 0 else (),
+                {},
+            )
 
     def submit(self, _, ticket, image, *_args):
         assert self.pending is None
         line = int(image is self.images[-1])
         if image is self.images[0] or line:
-            hit = Match("精确匹配", 100, Line(str(line), TEXTS[line], f"Fixture {line}"))
+            node = self.scene[str(line)]
+            hit = Match("精确匹配", 100, node.line, position=node.position)
         else:
             hit = Match("可能仍在逐字显示")
         done = self.now + self.ocr_ms + 1
@@ -53,7 +67,9 @@ class TimedOCR:
             match_ms=1,
         )
         future = Future()
-        result = Result(ticket, Reading(TEXTS[line], 0.98), hit, self.ocr_ms, 1, timing)
+        result = Result(
+            ticket, Reading(TEXTS[line], 0.98), hit, self.ocr_ms, 1, timing, scene=self.scene
+        )
         self.pending = done, future, result
         return future
 
@@ -66,18 +82,26 @@ class TimedOCR:
         return True
 
 
-def simulate(images, target, backend, read_ms, source_interval, phase, mode, *, animate=False):
-    notify = mode == "events"
+def simulate(images, target, backend, read_ms, source_interval, phase, *, predict, burst, animate):
     session = Session(target, backend, 1)
     pool = TimedOCR(images, 177 if animate else 223)
-    flow = Pipeline(pool)
     text_at = 1000 + phase
     due = 0
+    burst_until = -1
     source_at = -1
-    pending = state = None
+    pending = None
     snap = Snapshot(session)
-    examined_at = 0
-    for now in range(2300 if animate else 1900):
+    first = None
+    first_source = None
+
+    def boost(_session, _now):
+        nonlocal due, burst_until
+        if burst and pool.now >= burst_until + 500:
+            burst_until = pool.now + round(BURST_SECONDS * 1000)
+            due = min(due, pool.now)
+
+    flow = Pipeline(pool, predict=predict, burst=boost)
+    for now in range(2500):
         pool.now = now
         frame_ready = False
         if pending is not None and now == pending[0]:
@@ -97,28 +121,24 @@ def simulate(images, target, backend, read_ms, source_interval, phase, mode, *, 
             pending = None
             frame_ready = True
         if pending is None and now >= due:
-            due = now + (110 if animate else round(BASE_INTERVAL * 1000))
+            period = BURST_INTERVAL if now < burst_until else BASE_INTERVAL
+            due = now + round(period * 1000)
             captured = now // source_interval * source_interval if source_interval else now
             if captured > source_at:
                 pending = (now + read_ms, captured)
                 source_at = captured
         ocr_ready = pool.complete()
-        process = (frame_ready or ocr_ready) if notify else now % 25 == 0
-        if process:
-            state = flow.step(snap, now / 1000)
-            examined_at = snap.timestamp
-        ui_ready = process if notify else now % 40 == 0
-        if (
-            ui_ready
-            and state
-            and state.result
-            and state.result.match.line
-            and state.result.match.line.id == "1"
-            and examined_at >= snap.timestamp
-        ):
-            shown = now + 3  # fixed raster/submit cost in the simulated schedule
-            return shown - text_at, shown - state.result.timing.changed_at * 1000
-    raise AssertionError("synthetic subtitle never appeared")
+        if not (frame_ready or ocr_ready):
+            continue
+        state = flow.step(snap, now / 1000)
+        if not (state.result and state.result.match.line and state.result.match.line.id == "1"):
+            continue
+        if first is None:
+            first = now + 3  # Fixed raster/submit cost independent of mode.
+            first_source = state.result.source
+        if state.result.source != "prediction":
+            return first - text_at, now - text_at, first_source
+    raise AssertionError("synthetic subtitle never verified")
 
 
 def scheduling(animate=False):
@@ -129,30 +149,32 @@ def scheduling(animate=False):
     areas = dict(zip(map(id, images), regions, strict=True))
     rect = Rect(0, 0, 2560, 1440)
     target = Target(1, 2, rect, rect, rect, "fixture", 96)
+    print("Simulated text change to first display and OCR verification, P50/P95 (ms), n=100")
     with patch.object(pipeline, "locate", lambda image, _: areas[id(image)]):
-        if animate:
-            print(
-                "BitBlt without input, 218 ms of evolving text, 110 ms capture cadence, 177 ms OCR"
-            )
-            for mode in ("baseline", "events"):
-                totals = [
-                    simulate(images, target, 2, 10, 0, phase, mode, animate=True)[1]
-                    for phase in range(110)
-                ]
-                p50, p95 = percentiles(totals)
-                print(f"{mode:9s} changed frame to display P50/P95: {p50:.0f}/{p95:.0f} ms (n=110)")
-            return
-        print("Backend / mode        scene change P50/P95   detected frame P50/P95 (ms, n=100)")
         for index, (backend, read_ms, source_interval) in enumerate(BACKENDS):
-            for mode in ("baseline", "events"):
+            for predict, burst in ((False, True), (True, False), (True, True)):
                 times = [
-                    simulate(images, target, index, read_ms, source_interval, phase, mode)
+                    simulate(
+                        images,
+                        target,
+                        index,
+                        read_ms,
+                        source_interval,
+                        phase,
+                        predict=predict,
+                        burst=burst,
+                        animate=animate,
+                    )
                     for phase in range(100)
                 ]
-                transitions, changes = zip(*times, strict=True)
-                p50, p95 = percentiles(transitions)
-                c50, c95 = percentiles(changes)
-                print(f"{backend:7s} {mode:9s} {p50:6.0f}/{p95:<6.0f}   {c50:6.0f}/{c95:<6.0f}")
+                first, confirmed, sources = zip(*times, strict=True)
+                p50, p95 = percentiles(first)
+                c50, c95 = percentiles(confirmed)
+                print(
+                    f"{backend:6s} predict={predict!s:5s} burst={burst!s:5s}  "
+                    f"{p50:5.0f}/{p95:<5.0f} {c50:5.0f}/{c95:<5.0f}  "
+                    f"predicted first {sources.count('prediction'):3d}%"
+                )
 
 
 def cpu_ocr(prewarm):
@@ -176,9 +198,7 @@ def cpu_ocr(prewarm):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ocr", choices=("cold", "prewarm"))
-    parser.add_argument(
-        "--visual", action="store_true", help="Measure gradual text changes without input"
-    )
+    parser.add_argument("--visual", action="store_true", help="Measure gradual text changes")
     options = parser.parse_args()
     if options.ocr:
         cpu_ocr(options.ocr == "prewarm")

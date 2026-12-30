@@ -59,8 +59,8 @@ def populate(db, data):
 
 def build(source, destination=None):
     destination = destination or default_path()
-    if source.resolve() == destination.resolve():
-        raise ValueError("源文件和数据库不能相同")
+    if source.resolve() in (destination.resolve(), previous_path(destination).resolve()):
+        raise ValueError("源文件不能覆盖数据库或其备份")
     with source.open("rb") as stream:
         raw = stream.read(64 * 1024**2 + 1)
     if len(raw) > 64 * 1024**2:
@@ -162,7 +162,11 @@ def rollback(destination=None):
 class Library:
     def __init__(self, path):
         self.db = connect_readonly(path)
-        self.version = self.db.execute("PRAGMA user_version").fetchone()[0]
+        try:
+            self.version = self.db.execute("PRAGMA user_version").fetchone()[0]
+        except sqlite3.Error:
+            self.db.close()
+            raise
         self._keys = None
 
     def info(self):

@@ -98,12 +98,106 @@ def same(a, b):
     delta = cv2.absdiff(a.mask, b.mask)
     area = max(1, cv2.countNonZero(a.mask), cv2.countNonZero(b.mask))
     if cv2.countNonZero(delta) > 0.115 * area:
-        return False
+        return translated(a, b)
     # A single changed word in an otherwise very long sentence matters.
     h, w = delta.shape
     block = max(8, round(h / 4))
     tiles = cv2.resize(delta, (max(1, w // block), 4), interpolation=cv2.INTER_AREA)
-    return tiles.max() < 35
+    return tiles.max() < 35 or translated(a, b)
+
+
+def translated(a, b):
+    """Accept small uniform detector or capture shifts with matching glyphs."""
+    if (a.speaker is None) != (b.speaker is None):
+        return False
+    a_boxes = a.lines + ((a.speaker,) if a.speaker else ())
+    b_boxes = b.lines + ((b.speaker,) if b.speaker else ())
+    dx, dy = (other - original for original, other in zip(a_boxes[0][:2], b_boxes[0][:2]))
+    if not (0 < max(abs(dx), abs(dy)) <= 2):
+        return False
+    for old, new in zip(a_boxes, b_boxes, strict=True):
+        if (old[0] + dx, old[1] + dy, old[2] + dx, old[3] + dy) != new:
+            return False
+        x, y, right, bottom = old
+        left, top, right2, bottom2 = new
+        if cv2.countNonZero(
+            cv2.absdiff(a.mask[y:bottom, x:right], b.mask[top:bottom2, left:right2])
+        ):
+            return False
+    return True
+
+
+def body_rows(region):
+    return tuple(region.mask[y:bottom, x:right] for x, y, right, bottom in region.lines)
+
+
+def novel_ink(row, previous):
+    """Fraction of ink that cannot be explained by a previous row or a slight fade."""
+    height, width = row.shape
+    old_height, old_width = previous.shape
+    h, w = max(height, old_height) + 4, max(width, old_width) + 4
+    tolerance = max(1, min(2, round(height / 24)))
+    kernel = np.ones((2 * tolerance + 1,) * 2, dtype=np.uint8)
+    count = max(1, cv2.countNonZero(row))
+    best = 1.0
+    # Align by the start, middle, and end to account for centered text changing width.
+    for offset in (0, 0.5, 1):
+        left = 2 + round((w - 4 - old_width) * offset)
+        canvas = np.zeros((h, w), dtype=np.uint8)
+        canvas[2 : 2 + old_height, left : left + old_width] = previous
+        nearby = cv2.dilate(canvas, kernel)
+        x = 2 + round((w - 4 - width) * offset)
+        matching = cv2.bitwise_and(row, nearby[2 : 2 + height, x : x + width])
+        best = min(best, 1 - cv2.countNonZero(matching) / count)
+    return best
+
+
+def body_changed(old, new):
+    if old is None or new is None or old.mask.shape != new.mask.shape or same(old, new):
+        return False
+    old_rows, new_rows = body_rows(old), body_rows(new)
+
+    def has_new_ink(rows, reference):
+        return any(min(novel_ink(row, prior) for prior in reference) >= 0.15 for row in rows)
+
+    # Both bodies need distinct glyphs. Losing a line or gaining a partial
+    # wrapping row alone does not establish a different subtitle.
+    return has_new_ink(new_rows, old_rows) and has_new_ink(old_rows, new_rows)
+
+
+class VisualChange:
+    MIN_AGREEMENT = 0.075
+
+    def __init__(self):
+        self.reference = None
+        self.candidate = None
+        self.since = None
+        self.fired = False
+        self.uncertain = False
+
+    def anchor(self, region):
+        self.reference = region
+        self.candidate = self.since = None
+        self.fired = False
+        self.uncertain = False
+
+    def observe(self, region, captured_at):
+        """Return a burst hint and the first capture time of a verified change."""
+        if self.fired or self.uncertain:
+            return False, None
+        if self.candidate is None:
+            if not body_changed(self.reference, region):
+                return False, None
+            self.candidate, self.since = region, captured_at
+            return True, None
+        if not same(self.candidate, region):
+            # More than one plausible outline could be animation or a skipped line.
+            self.uncertain = True
+            return False, None
+        if captured_at - self.since >= self.MIN_AGREEMENT:
+            self.fired = True
+            return False, self.since
+        return False, None
 
 
 STABLE_SECONDS = 0.15

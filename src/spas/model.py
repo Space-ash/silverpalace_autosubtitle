@@ -39,3 +39,7 @@ class Match:
     scene: str = ""
     retry: bool = False
     ambiguous: bool = False
+    position: Position | None = None
+    needs_speaker: bool = False
+    choice_visible: bool = False
+    scene_key: tuple[str, str] | None = None
