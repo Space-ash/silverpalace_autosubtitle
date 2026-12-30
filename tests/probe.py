@@ -63,8 +63,8 @@ def probe(mode):
             focused()
             box = target.client.english
             # Hit-test inside an opaque glyph, not the transparent margin.
-            rendered = overlay.grab().toImage()
-            pixels = np.frombuffer(rendered.bits(), dtype=np.uint8).reshape(
+            rendered = overlay.frame
+            pixels = np.frombuffer(rendered.constBits(), dtype=np.uint8).reshape(
                 rendered.height(), rendered.width(), 4
             )
             y, x = np.argwhere(pixels[:, :, 1] > 200)[0]

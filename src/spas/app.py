@@ -7,6 +7,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from time import perf_counter
 
@@ -37,6 +38,8 @@ from .overlay import Overlay, test_sentence
 from .pipeline import Listener
 from .resolver import Resolver
 from .worker import Session, Worker
+
+trace = logging.getLogger("spas.subtitle.ui")
 
 STYLE = """
 QWidget { background:#10171f; color:#e2e9ef; font: 14px 'Microsoft YaHei UI'; }
@@ -215,7 +218,6 @@ class Panel(QWidget):
             self.paused = not self.paused
         elif key == 2:
             self.hidden_text = not self.hidden_text
-            self.rendered_ticket = None
         elif key == 3 and not self.paused:
             self.target = None
         self.tick()
@@ -273,29 +275,36 @@ class Panel(QWidget):
             self.import_button.setEnabled(False)
         self.tick()
 
-    def dialogue(self, snap, info):
-        state = self.listener.latest
+    def dialogue(self, snap, state, info):
         if not snap.session or state.session != snap.session or snap.image is None:
             return ""
         info.append(state.status)
         result = state.result
-        if not result:
+        if (
+            not result
+            or result.ticket.session != state.session
+            or result.ticket.generation != state.generation
+        ):
             return ""
         reading, hit = result.reading, result.match
-        english = hit.line.en if hit.line else ""
+        line = hit.line if hit else None
+        english = line.en if line else ""
+        if self.rendered_ticket != result.ticket and state.observed_at < snap.timestamp:
+            trace.debug("ui_defer %s latest_frame=%d", result.ticket.trace_id, snap.sequence)
+            return ""
         if self.last_ticket != result.ticket:
-            if state.observed_at < snap.timestamp:
-                return ""
             self.last_ticket = result.ticket
             self.debug.setPlainText(
                 f"OCR  {reading.confidence:.3f}    {reading.speaker}    {reading.text}\n"
-                f"{hit.reason}    {hit.score:.1f} / 100    ID  {hit.line.id if hit.line else '—'}\n"
+                f"{state.status}    {hit.score if hit else 0:.1f} / 100    ID  {line.id if line else '—'}\n"
                 f"识别 {result.ocr_ms:.0f} ms    匹配 {result.match_ms:.1f} ms    丢弃 {state.discarded} 次\n\n"
                 f"{english or '未显示英文'}"
             )
-        if self.rendered_ticket == result.ticket and not self.overlay.isVisible():
-            return ""
         return english
+
+    def hide_subtitle(self, reason):
+        self.rendered_ticket = None
+        self.overlay.hide(reason)
 
     def tick(self):
         self.check_ocr()
@@ -310,7 +319,12 @@ class Panel(QWidget):
         if self.paused:
             target = None
         if target != self.target:
-            self.overlay.hide()
+            reason = "target_change"
+            if not target:
+                reason = (
+                    "stopped" if not self.running else "paused" if self.paused else "focus_lost"
+                )
+            self.hide_subtitle(reason)
             self.target = target
             self.generation += 1
             self.since = perf_counter()
@@ -320,7 +334,6 @@ class Panel(QWidget):
                 if mode != 1 and roi.y + roi.h > target.client.english.y:
                     self.worker.select(None)
                     self.state.setText("中文区域与英文重叠，请停止后调整")
-                    self.overlay.hide()
                     self.target = None
                     return
                 capture_target = replace(target, roi=roi)
@@ -350,28 +363,30 @@ class Panel(QWidget):
             f"{target.dpi / 96:.0%}  ·  {target.device}"
         )
         info = []
+        state = self.listener.latest if mode == 3 else None
         snap = self.worker.latest
-        if mode == 3:
-            text = self.dialogue(snap, info)
-            if self.hidden_text:
-                text = ""
-                info.append("已隐藏 · F10 显示")
-            if self.hotkeys.errors:
-                info.append("热键冲突 " + "、".join(self.hotkeys.errors))
-        else:
-            text = test_sentence(int(now - self.since)) if mode != 1 else ""
-        if text:
-            try:
-                ok = self.overlay.display(target, text)
-                if mode == 3:
-                    self.rendered_ticket = self.last_ticket
-                if mode != 3 or not ok:
-                    info.append("字幕样式正常，可见性需目视" if ok else "字幕样式异常")
-            except (RuntimeError, pywintypes.error, OSError) as exc:
-                self.overlay.hide()
-                info.append("字幕窗失败 · " + type(exc).__name__)
-        else:
-            self.overlay.hide()
+        try:
+            if state is not None:
+                text = self.dialogue(snap, state, info)
+                if self.hidden_text:
+                    self.hide_subtitle("manual_hide")
+                    info.append("已隐藏 · F10 显示")
+                else:
+                    ticket = state.result.ticket if text else None
+                    context = f"session={self.generation} generation={state.generation} frame={snap.sequence}"
+                    ok = self.overlay.display(target, text, ticket=ticket, context=context)
+                    self.rendered_ticket = ticket if ok else None
+                    if not ok:
+                        info.append("字幕样式异常")
+                if self.hotkeys.errors:
+                    info.append("热键冲突 " + "、".join(self.hotkeys.errors))
+            elif mode != 1:
+                ok = self.overlay.display(target, test_sentence(int(now - self.since)))
+                info.append("字幕样式正常，可见性需目视" if ok else "字幕样式异常")
+        except (RuntimeError, pywintypes.error, OSError) as exc:
+            self.hide_subtitle("display_error")
+            trace.debug("display_error %s", type(exc).__name__)
+            info.append("字幕窗失败 · " + type(exc).__name__)
         if mode and snap.session and snap.session.generation == self.generation:
             info.append(
                 f"{snap.status}  ·  {snap.sequence} 帧 / {snap.changed} 次变化  ·  "
@@ -438,6 +453,15 @@ def main():
     root = Path(os.environ["LOCALAPPDATA"]) / "SilverPalaceAutoSubtitle"
     root.mkdir(exist_ok=True)
     logging.basicConfig(filename=root / "spas.log", encoding="utf-8", level=logging.WARNING)
+    if os.environ.get("SPAS_SUBTITLE_TRACE") == "1":
+        logger = logging.getLogger("spas.subtitle")
+        logger.setLevel(logging.DEBUG)
+        logger.propagate = False
+        handler = RotatingFileHandler(
+            root / "subtitle-trace.log", maxBytes=2 * 1024 * 1024, backupCount=2, encoding="utf-8"
+        )
+        handler.setFormatter(logging.Formatter("%(asctime)s %(name)s %(message)s"))
+        logger.addHandler(handler)
     app = QApplication(sys.argv)
     panel = Panel()
     panel.show()

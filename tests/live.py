@@ -32,10 +32,12 @@ def score_overlay(overlay, target):
     import mss
 
     box = target.client.english
-    rendered = overlay.grab().toImage()
+    rendered = overlay.frame
+    if rendered is None:
+        return None
     if (rendered.width(), rendered.height()) != (box.w, box.h):
         return None
-    rgba = np.frombuffer(rendered.bits(), np.uint8).reshape(box.h, box.w, 4)
+    rgba = np.frombuffer(rendered.constBits(), np.uint8).reshape(box.h, box.w, 4)
     white = (rgba[:, :, 1] > 240) & (rgba[:, :, 3] > 250)
     outline = (rgba[:, :, 1] < 15) & (rgba[:, :, 3] > 250)
     if not white.any() or not outline.any():

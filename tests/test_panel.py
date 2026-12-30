@@ -75,13 +75,12 @@ def test_panel_waits_for_latest_frame_before_showing_new_result(monkeypatch):
         panel.listener = SimpleNamespace(
             latest=State(session, 1, "精确匹配", result, observed_at=1.1)
         )
-        assert panel.dialogue(frame, []) == ""
+        assert panel.dialogue(frame, panel.listener.latest, []) == ""
         panel.listener.latest = State(session, 1, "精确匹配", result, observed_at=1.2)
-        assert panel.dialogue(frame, []) == "See you tomorrow."
+        assert panel.dialogue(frame, panel.listener.latest, []) == "See you tomorrow."
         assert "我们明天再见" in panel.debug.toPlainText()
-        panel.rendered_ticket = ticket
-        assert not panel.overlay.isVisible()
-        assert panel.dialogue(frame, []) == ""
+        panel.listener.latest = State(session, 2, "等待文字稳定", result, observed_at=1.2)
+        assert panel.dialogue(frame, panel.listener.latest, []) == ""
     finally:
         panel.listener = None
         panel.close()
@@ -117,5 +116,61 @@ def test_f8_native_message_pauses_and_restarts_capture(monkeypatch):
         assert not panel.paused and panel.worker.latest.session.generation > previous.generation
     finally:
         monkeypatch.undo()
+        panel.close()
+        qt.processEvents()
+
+
+def test_listening_clears_between_lines_but_hides_on_focus_pause_and_stop(monkeypatch):
+    qt = QApplication.instance() or QApplication([])
+    rect = Rect(0, 0, 2560, 1440)
+    target = Target(15, 16, rect, rect, rect, "fixture", 96)
+    monkeypatch.setattr(app, "list_windows", lambda: [("fixture", (15, 16))])
+    monkeypatch.setattr(app.win32gui, "IsWindow", lambda _: True)
+    current = target
+    monkeypatch.setattr(app, "foreground", lambda _: current)
+    panel = app.Panel()
+    try:
+        panel.timer.stop()
+        panel.worker.shutdown()
+        panel.windows.setCurrentIndex(1)
+        panel.running = True
+        fake_listener = SimpleNamespace(
+            latest=State(), stop_event=SimpleNamespace(set=lambda: None), join=lambda: None
+        )
+        panel.listener = fake_listener
+
+        def publish(line=None):
+            session = panel.worker.latest.session
+            image = np.zeros((10, 10, 3), dtype=np.uint8)
+            if line:
+                ticket = Ticket(session, 1, 1, 1.0)
+                match = Match("精确匹配", 100, Line("demo", "我们明天再见", line))
+                result = Result(ticket, Reading("我们明天再见", 0.99), match, 20, 1)
+                fake_listener.latest = State(session, 1, "精确匹配", result, observed_at=1.2)
+            else:
+                fake_listener.latest = State(session, 2, "未检测到居中对白", observed_at=1.2)
+            panel.worker.latest = Snapshot(session, 2, timestamp=1.2, image=image)
+            panel.tick()
+
+        panel.tick()
+        publish("See you tomorrow.")
+        assert panel.overlay.isVisible() and any(panel.overlay.frame.constBits())
+        publish()
+        assert panel.overlay.isVisible() and not any(panel.overlay.frame.constBits())
+        panel.handle_hotkey(4)
+        assert not panel.overlay.isVisible() and panel.worker.latest.session is None
+        panel.handle_hotkey(4)
+        publish("The next morning.")
+        current = None
+        panel.tick()
+        assert not panel.overlay.isVisible()
+        current = target
+        panel.tick()
+        publish("The ferry is here.")
+        assert panel.overlay.isVisible()
+        panel.toggle()
+        assert not panel.overlay.isVisible() and panel.worker.latest.session is None
+    finally:
+        panel.listener = None
         panel.close()
         qt.processEvents()
