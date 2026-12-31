@@ -17,6 +17,7 @@ from .detection import (
     locate,
     outline_progresses,
     retains_body,
+    same,
     same_speaker,
     speaker_shape,
 )
@@ -31,6 +32,7 @@ from .worker import Session, Snapshot
 
 trace = logging.getLogger("spas.subtitle.pipeline")
 VERIFY_SECONDS = 0.9
+HANDOFF_SECONDS = 0.25
 LOCK_SECONDS = 0.23
 
 
@@ -80,12 +82,21 @@ class State:
     stream: int = 0
     story: StoryStatus = field(default_factory=StoryStatus)
     display: Result | None = None
+    published_at: float | None = None
 
 
 @dataclass(frozen=True)
 class ConfirmedCaption:
     result: Result
     outline: Region
+
+
+@dataclass(frozen=True)
+class PendingPrediction:
+    ticket: Ticket
+    region: Region
+    deadline: float
+    handing_off: bool = False
 
 
 class Verification(StrEnum):
@@ -193,7 +204,6 @@ class Pipeline:
         self.configured_player = getattr(resolve, "player", "")
         self.tracker = DialogueTracker(self.configured_player, getattr(resolve, "gender", ""))
         self.pending = None
-        self.pending_region = None
         self.job = None
         self.ticket = None
         self.discarded = 0
@@ -248,15 +258,16 @@ class Pipeline:
             self.tracker.invalidate()
 
     def update_pending_outline(self, snap, now):
-        ticket, _ = self.pending
+        ticket = self.pending.ticket
         if (
-            not self.old_present
+            not self.pending.handing_off
+            and not self.old_present
             and self.region is not None
             and snap.timestamp - ticket.timestamp <= self.visual.WINDOW
-            and outline_progresses(self.pending_region, self.region)
+            and outline_progresses(self.pending.region, self.region)
             and body_changed(self.visual.reference, self.region)
         ):
-            self.pending_region = self.region
+            self.pending = replace(self.pending, region=self.region)
             new_ticket = replace(
                 ticket,
                 generation=self.gate.generation,
@@ -269,6 +280,29 @@ class Pipeline:
         self.finish_prediction("unverified", now, reason)
         self.restore_or_retire_prediction()
         return None
+
+    def prediction_deadline(self, now):
+        pending = self.pending
+        if not pending or now < pending.deadline:
+            return
+        hard_deadline = pending.deadline + HANDOFF_SECONDS
+        if (
+            not pending.handing_off
+            and now < hard_deadline
+            and not self.old_present
+            and same(pending.region, self.region)
+        ):
+            self.pending = replace(pending, deadline=hard_deadline, handing_off=True)
+            if self.latency:
+                self.latency.turn_event("handoff_started")
+            self.gate.retry_without_speculation()
+            self.update("预测超时 · 等待 OCR 交接", self.display)
+            return
+        self.finish_prediction(Verification.TIMEOUT, now, "timeout")
+        self.restore_or_retire_prediction()
+        if not pending.handing_off:
+            self.gate.retry_without_speculation()
+        self.update("预测验证超时 · 等待 OCR")
 
     def restore_or_retire_prediction(self):
         self.suppress_prediction = True
@@ -371,6 +405,14 @@ class Pipeline:
                 self.finish_prediction("unverified", now, "old_body_returned")
                 self.restore_or_retire_prediction()
                 self.update("检测到原句轮廓 · 等待 OCR")
+            elif (
+                self.pending
+                and self.pending.handing_off
+                and not same(self.pending.region, self.region)
+            ):
+                self.finish_prediction("unverified", now, "outline_changed")
+                self.restore_or_retire_prediction()
+                self.update("交接画面已变化 · 等待 OCR")
             if self.old_present and self.visual.reference is not self.gate.reference:
                 if body_changed(self.visual.reference, self.region):
                     self.turn_event("old_body_blocked")
@@ -432,18 +474,15 @@ class Pipeline:
                 self.update(self.state.status)
         if self.gate.reference is None:
             self.changed_at = self.detected_at = None
-        if self.pending and now >= self.pending[1]:
-            self.finish_prediction(Verification.TIMEOUT, now, "timeout")
-            self.restore_or_retire_prediction()
-            self.gate.retry_without_speculation()
-            self.update("预测验证超时 · 等待 OCR")
         if visual_change is not None:
             self.try_prediction(snap, now, visual_change)
-        if self.job is not None and self.job.done():
-            current = self.current_ticket()
-            # The recognition worker can finish before the required later captures.
-            if current and self.confirmed_at is None:
-                return self.state
+        current = self.job is not None and self.current_ticket()
+        # Completed OCR wins over a deadline when its newer frame has already confirmed it.
+        if (
+            self.job is not None
+            and self.job.done()
+            and (not current or self.confirmed_at is not None)
+        ):
             job, self.job = self.job, None
             error = job.exception()
             result = None if error else job.result()
@@ -492,6 +531,7 @@ class Pipeline:
                 self.update("预测待验证 · 等待清晰 OCR", self.state.result)
             else:
                 self.accept(replace(result, timing=timing), snap, now, verification)
+        self.prediction_deadline(now)
         early_source = None
         ready = False
         if self.session:
@@ -542,10 +582,10 @@ class Pipeline:
         else:
             self.stable_job_generation = self.gate.generation
         self.gate.sent()
-        self.update(
-            "识别中 · 等待后续画面确认" if early_source else "识别中",
-            self.state.result if self.pending else None,
-        )
+        status = "识别中 · 等待后续画面确认" if early_source else "识别中"
+        if self.pending and self.pending.handing_off:
+            status = "预测超时 · 等待 OCR 交接"
+        self.update(status, self.state.result if self.pending else None)
         context = self.tracker.context
         if not self.configured_player and self.tracker.player:
             context = replace(context or Context(None, trusted=False), player=self.tracker.player)
@@ -583,8 +623,7 @@ class Pipeline:
         ticket = Ticket(
             self.session, self.gate.generation, snap.sequence, snap.timestamp, timing, self.stream
         )
-        self.pending = (ticket, now + VERIFY_SECONDS)
-        self.pending_region = self.region
+        self.pending = PendingPrediction(ticket, self.region, now + VERIFY_SECONDS)
         self.turn_prediction = (self.gate.generation, ticket)
         self.tracker.predicted_node = following
         if self.latency:
@@ -597,9 +636,8 @@ class Pipeline:
 
     def finish_prediction(self, outcome, now, reason=None):
         if self.pending:
-            ticket, _ = self.pending
+            ticket = self.pending.ticket
             self.pending = None
-            self.pending_region = None
             self.tracker.predicted_node = None
             trace.debug("prediction_%s %s", outcome, ticket.trace_id)
             if self.latency:
@@ -659,7 +697,11 @@ class Pipeline:
             previous = self.confirmed
             same_caption = bool(previous and same_line(previous.result.match.line, hit.line))
             if self.pending:
-                ticket, _ = self.pending
+                ticket = self.pending.ticket
+                if self.pending.handing_off and self.latency:
+                    self.latency.turn_event("handoff_completed")
+                    if self.display.match.line.en == hit.line.en:
+                        self.latency.turn_event("handoff_same_english")
                 outcome = verification
                 self.finish_prediction(outcome, now)
                 source = {
@@ -801,9 +843,15 @@ class Listener(Thread):
                 snap = self.worker.latest
                 state = flow.step(snap, perf_counter(), can_submit=warming.done())
                 if self.worker.latest is snap:
-                    self.latest = replace(state, observed_at=snap.timestamp)
-                elif not state.result and self.worker.latest.session == state.session:
-                    self.latest = state
+                    state = replace(state, observed_at=snap.timestamp)
+                elif state.result or self.worker.latest.session != state.session:
+                    state = self.latest
+                published_at = (
+                    self.latest.published_at
+                    if state.display is self.latest.display
+                    else perf_counter()
+                )
+                self.latest = replace(state, published_at=published_at)
                 if self.notify is not None:
                     published = self.latest
                     notice = (
@@ -816,7 +864,7 @@ class Listener(Thread):
                     if last_notice != notice:
                         last_notice = notice
                         self.notify()
-                timeout = max(0, flow.pending[1] - perf_counter()) if flow.pending else 0.25
+                timeout = max(0, flow.pending.deadline - perf_counter()) if flow.pending else 0.25
                 wakeup.wait(min(0.25, timeout))
             if flow.job is not None:
                 wait((flow.job,))

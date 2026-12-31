@@ -15,7 +15,7 @@ from spas.detection import VisualChange, locate
 from spas.geometry import Rect, Target
 from spas.latency import Latency
 from spas.model import Match, Position
-from spas.pipeline import VERIFY_SECONDS, Pipeline, Result
+from spas.pipeline import HANDOFF_SECONDS, VERIFY_SECONDS, Pipeline, Result
 from spas.reading import Reading
 from spas.resolver import Resolver
 from spas.story_graph import Kind
@@ -211,7 +211,7 @@ def test_restart_or_focus_loss_invalidates_old_results(run, focus_lost):
     assert run.latency.predictions["unverified"] == 1
 
 
-def test_timeout_clears_prediction_and_falls_back_to_regular_ocr(run):
+def test_first_timeout_poll_after_hard_limit_clears_and_falls_back_to_regular_ocr(run):
     run.initial()
     run.frame(1)
     predicted = run.frame(1).result
@@ -219,16 +219,101 @@ def test_timeout_clears_prediction_and_falls_back_to_regular_ocr(run):
     assert run.frame(1).result is predicted  # One attempt on a stable, enhanced crop.
     run.ocr(1, 0.7)
     assert run.frame(1).result is predicted
-    state = run.flow.step(run.snap, 0.5 + VERIFY_SECONDS + 0.01)
+    late = 0.5 + VERIFY_SECONDS + HANDOFF_SECONDS + 0.01
+    state = run.flow.step(run.snap, late)
     assert not state.result and state.story.confirmed is None
     assert state.story.scene == ("1", "10") and not run.flow.tracker.context.trusted
     assert run.latency.predictions["unverified"] == 1
     assert run.latency.cancellations["timeout"] == 1
     if run.flow.job is None:
-        run.frame(1, 1.42)
+        run.frame(1, late + 0.01)
     run.ocr(1)
-    state = run.frame(1, 1.50)
+    state = run.frame(1, late + 0.09)
     assert state.result.source == "ocr" and state.story.confirmed.position.path == "1"
+
+
+def start_timeout_handoff(run):
+    run.initial()
+    run.frame(1)
+    predicted = run.frame(1).display
+    run.ocr(1, 0.7)
+    assert run.frame(1).display is predicted
+    run.ocr(1, 0.7)
+    assert run.frame(1).display is predicted
+    soft_deadline = 0.5 + VERIFY_SECONDS
+    # Dirty-frame capture backends can retain the last stable snapshot while nothing changes.
+    assert run.flow.step(run.snap, soft_deadline + 0.01).display is predicted
+    assert run.flow.pending.handing_off
+    assert run.flow.pending.deadline == pytest.approx(soft_deadline + HANDOFF_SECONDS)
+    return predicted
+
+
+@pytest.mark.parametrize(
+    ("actual", "source"), [(1, "verified"), (2, "correction"), (0, "restored")]
+)
+def test_handoff_replaces_only_after_ocr_without_any_blank(run, actual, source):
+    prediction = start_timeout_handoff(run)
+    run.ocr(actual)
+    result = run.frame(1, 1.50).display
+    assert result.source == source and result.match.line.en == EN[actual]
+    assert run.flow.pending is None
+    assert run.latency.turns["handoff_started"] == run.latency.turns["handoff_completed"] == 1
+    assert run.latency.turns["handoff_same_english"] == int(actual == 1)
+    assert not run.latency.cancellations["timeout"]
+    if actual == 1:
+        assert result.display_ticket == prediction.display_ticket
+        assert result.ticket != prediction.ticket
+
+
+@pytest.mark.parametrize("at_hard_limit", [False, True])
+def test_completed_ocr_is_processed_before_the_deadline_rule(run, at_hard_limit):
+    if at_hard_limit:
+        predicted = start_timeout_handoff(run)
+        stamp = 0.5 + VERIFY_SECONDS + HANDOFF_SECONDS
+    else:
+        run.initial()
+        run.frame(1)
+        predicted = run.frame(1).display
+        stamp = 1.40
+    run.ocr(1)
+    verified = run.frame(1, stamp).display
+    assert verified.source == "verified"
+    assert verified.display_ticket == predicted.display_ticket
+    assert not run.latency.cancellations["timeout"]
+
+
+def test_handoff_has_a_hard_limit_even_if_ocr_lacks_a_new_confirming_frame(run):
+    start_timeout_handoff(run)
+    run.ocr(1)
+    # The OCR future is done, but the capture used to submit it is still the newest one.
+    assert run.flow.step(run.snap, 1.64).display is not None
+    assert run.flow.step(run.snap, 1.66).display is None
+    assert run.flow.pending is None
+    assert run.latency.cancellations["timeout"] == 1
+
+
+@pytest.mark.parametrize("interrupt", ["advance", "blank", "focus", "pause", "restart", "resize"])
+def test_handoff_cancels_without_accepting_the_old_job(run, interrupt):
+    start_timeout_handoff(run)
+    run.frames += (np.zeros_like(run.frames[1]),)
+    if interrupt in ("focus", "pause"):
+        state = run.flow.step(Snapshot(), 1.45)
+    elif interrupt == "restart":
+        run.session = replace(run.session, generation=3)
+        state = run.frame(1, 1.45, stream=2)
+    elif interrupt == "resize":
+        rect = Rect(0, 0, 1920, 1080)
+        target = replace(run.session.target, client=rect)
+        run.session = replace(run.session, target=target, generation=2)
+        state = run.frame(1, 1.45, stream=2)
+    else:
+        state = run.frame(2 if interrupt == "advance" else 5, 1.45)
+    assert state.display is None and run.flow.pending is None
+    discarded = run.flow.discarded
+    run.ocr(1)
+    snap = run.snap if interrupt not in ("focus", "pause") else Snapshot()
+    assert run.flow.step(snap, 1.48).display is None and run.flow.discarded == discarded + 1
+    assert run.latency.predictions["unverified"] == 1
 
 
 def test_confirmed_old_reading_retracts_prediction_immediately_and_disarms_it(run):
