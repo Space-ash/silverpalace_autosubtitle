@@ -221,7 +221,9 @@ def test_timeout_clears_prediction_and_falls_back_to_regular_ocr(run):
     assert run.frame(1).result is predicted
     state = run.flow.step(run.snap, 0.5 + VERIFY_SECONDS + 0.01)
     assert not state.result and state.story.confirmed is None
+    assert state.story.scene == ("1", "10") and not run.flow.tracker.context.trusted
     assert run.latency.predictions["unverified"] == 1
+    assert run.latency.cancellations["timeout"] == 1
     if run.flow.job is None:
         run.frame(1, 1.42)
     run.ocr(1)
@@ -359,3 +361,65 @@ def test_fades_jitter_background_and_animated_outlines_do_not_trigger():
     assert change.observe(locate(new), 1.02) == (False, None)
     assert change.observe(locate(new), 1.08) == (False, 1.0)
     assert change.observe(locate(new), 1.2) == (False, None)
+
+
+def test_latest_outline_can_settle_after_several_growing_prefixes(run):
+    run.initial()
+    run.frames += (strip(text=TEXT[1][:5]), strip(text=TEXT[1][:7]))
+    assert not run.frame(5, 0.40).result
+    assert not run.frame(6, 0.45).result
+    assert not run.frame(1, 0.50).result
+    predicted = run.frame(1, 0.60).result
+    assert predicted.source == "prediction" and predicted.timing.changed_at == 0.40
+    run.ocr(1)
+    assert run.frame(1, 0.68).result.source == "verified"
+    assert run.latency.turns["visual_unstable"] == 1
+
+
+def test_refinement_keeps_one_prediction_but_requires_a_fresh_ocr_ticket(run):
+    run.initial()
+    run.frames += (strip(text=TEXT[1][:-2]),)
+    assert not run.frame(5).result
+    predicted = run.frame(5).result
+    assert predicted.source == "prediction"
+    updated = run.frame(1)
+    assert updated.result.display_ticket == predicted.ticket
+    assert updated.result.ticket.generation != predicted.ticket.generation
+    run.ocr(1)
+    pending = run.frame(1)
+    assert pending.result.display_ticket == predicted.ticket
+    assert run.flow.discarded == 1
+    run.ocr(1)
+    confirmed = run.frame(1)
+    assert confirmed.result.source == "verified"
+    assert confirmed.result.display_ticket == predicted.ticket
+    assert run.latency.predictions["attempted"] == 1
+    assert not run.latency.predictions["unverified"]
+
+
+def test_unrelated_intermediate_shape_falls_back_and_preserves_scene(run):
+    run.initial()
+    assert not run.frame(1, 0.40).result
+    assert not run.frame(3, 0.43).result
+    assert not run.frame(3, 0.52).result
+    run.ocr(3, 0.75)
+    assert not run.frame(3, 0.60).result
+    run.ocr(3, 0.75)
+    missed = run.frame(3, 0.70)
+    assert missed.story.confirmed is None and missed.story.scene == ("1", "10")
+    assert run.flow.tracker.scene and not run.flow.tracker.context.trusted
+    assert not run.latency.predictions["attempted"]
+
+
+def test_blank_retires_prediction_once_and_cannot_restore_it(run):
+    run.initial()
+    run.frame(1)
+    assert run.frame(1).result.source == "prediction"
+    run.frames += (np.zeros_like(run.frames[1]),)
+    assert not run.frame(5).result
+    assert not run.frame(5).result
+    assert run.latency.cancellations["text_disappeared"] == 1
+    assert run.latency.turns["text_disappeared"] == 1
+    run.ocr(1)
+    assert not run.frame(1).result and run.flow.discarded == 1
+    assert not run.frame(1).result

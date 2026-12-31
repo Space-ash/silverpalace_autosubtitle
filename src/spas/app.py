@@ -81,7 +81,7 @@ class Panel(QWidget):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("SilverPalace AutoSubtitle · 0.1.0 · Phase 1E.3")
+        self.setWindowTitle("SilverPalace AutoSubtitle · 0.1.0 · Phase 1E.4")
         self.setMinimumWidth(610)
         self.resize(720, 730)
         self.setStyleSheet(STYLE)
@@ -329,6 +329,8 @@ class Panel(QWidget):
             )
         else:
             info.append("剧情位置待确认")
+            if story.scene:
+                info.append(f"缓存任务 {story.scene[0]} · 场景 {story.scene[1]}")
         result = state.result
         if (
             not result

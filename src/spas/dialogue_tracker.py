@@ -14,6 +14,7 @@ class Context:
     scene: tuple[str, str]
     branches: tuple[Line, ...] = ()
     options: tuple[str, ...] = ()
+    trusted: bool = True
 
 
 @dataclass(frozen=True)
@@ -21,6 +22,7 @@ class StoryStatus:
     confirmed: StoryNode | None = None
     predicted: StoryNode | None = None
     next_kind: Kind | None = None
+    scene: tuple[str, str] | None = None
 
 
 def reliable(match, reading):
@@ -43,6 +45,13 @@ class DialogueTracker:
 
     def invalidate(self):
         self.confirmed_node = self.predicted_node = self.context = None
+        self.scene = {}
+
+    def suspend(self):
+        """Keep the scene available while requiring fresh OCR to resume prediction."""
+        self.confirmed_node = self.predicted_node = None
+        if self.context:
+            self.context = Context(self.context.scene, trusted=False)
 
     def confirm(self, position, scene, scene_key=None):
         self.invalidate()
@@ -114,5 +123,8 @@ class DialogueTracker:
     def status(self):
         following = self.next_node()
         return StoryStatus(
-            self.confirmed_node, self.predicted_node, following.kind if following else None
+            self.confirmed_node,
+            self.predicted_node,
+            following.kind if following else None,
+            self.context.scene if self.context else None,
         )

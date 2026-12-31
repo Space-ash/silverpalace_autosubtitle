@@ -215,38 +215,69 @@ def body_changed(old, new):
     return has_new_ink(new_rows, old_rows) and has_new_ink(old_rows, new_rows)
 
 
+def outline_progresses(old, new):
+    """An evolving subtitle retains its prior glyphs, even when recentered."""
+    if old is None or new is None or old.mask.shape != new.mask.shape:
+        return False
+    earlier, later = body_rows(old), body_rows(new)
+    if len(earlier) > len(later):
+        return False
+    return all(
+        0.72 * a.shape[0] <= b.shape[0] <= 1.4 * a.shape[0]
+        and b.shape[1] >= 0.90 * a.shape[1]
+        and novel_ink(a, b) <= 0.11
+        for a, b in zip(earlier, later, strict=False)
+    )
+
+
 class VisualChange:
     MIN_AGREEMENT = 0.075
+    WINDOW = 0.65
+    DROPOUT = 0.16
 
     def __init__(self):
-        self.reference = None
-        self.candidate = None
-        self.since = None
-        self.fired = False
-        self.uncertain = False
+        self.anchor(None)
 
     def anchor(self, region):
         self.reference = region
         self.candidate = self.since = None
+        self.started = self.missing_at = None
         self.fired = False
-        self.uncertain = False
+        self.unstable = self.blocked = False
 
-    def observe(self, region, captured_at):
+    def observe(self, region, captured_at, minimum_width=0):
         """Return a burst hint and the first capture time of a verified change."""
-        if self.fired or self.uncertain:
+        if self.fired or self.blocked:
             return False, None
         if self.candidate is None:
             if not body_changed(self.reference, region):
                 return False, None
-            self.candidate, self.since = region, captured_at
+            self.candidate, self.started, self.since = region, captured_at, captured_at
             return True, None
-        if not same(self.candidate, region):
-            # More than one plausible outline could be animation or a skipped line.
-            self.uncertain = True
+        if captured_at - self.started > self.WINDOW:
+            self.unstable = self.blocked = True
             return False, None
-        if captured_at - self.since >= self.MIN_AGREEMENT:
+        if region is None:
+            self.unstable = True
+            if self.missing_at is None:
+                self.missing_at = captured_at
+            return False, None
+        agrees = same(self.candidate, region)
+        if self.missing_at is not None or not agrees:
+            self.unstable = True
+            if (
+                (self.missing_at is not None and captured_at - self.missing_at > self.DROPOUT)
+                or not body_changed(self.reference, region)
+                or (not agrees and not outline_progresses(self.candidate, region))
+            ):
+                self.blocked = True
+                return False, None
+            self.candidate, self.since, self.missing_at = region, captured_at, None
+            return False, None
+        width = sum(right - left for left, _, right, _ in region.lines)
+        if captured_at - self.since >= self.MIN_AGREEMENT and width >= minimum_width:
             self.fired = True
-            return False, self.since
+            return False, self.started
         return False, None
 
 

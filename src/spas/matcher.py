@@ -191,7 +191,7 @@ class Matcher:
                 return Match("说话人与候选冲突", score)
         if branches:
             reason += " · 分支首句"
-        if len(rows) > 1 and (story or scene):
+        if len(rows) > 1 and ((story and story.trusted) or scene):
             local = [
                 r
                 for r in rows
