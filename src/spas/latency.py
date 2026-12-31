@@ -24,6 +24,7 @@ CATEGORIES = (
     ("ocr_first", "OCR 首次上屏"),
     ("wrong_visible", "错误预测可见时长"),
     ("unverified_visible", "未验证预测可见时长"),
+    ("same_english_gap", "非主动清空后恢复相同英文"),
     ("warmup", "后台预热"),
 )
 EarlySource = Literal["visual"]
@@ -45,6 +46,12 @@ TURN_LABELS = {
     "unexpected_clear": "疑似异常清空（短时恢复同一节点）",
     "repeat_display": "同一字幕票据重复上屏",
     "dialogue_changed": "OCR 确认换句",
+    "handoff_started": "超时后进入短交接",
+    "handoff_completed": "超时后完成平滑交接",
+    "handoff_same_english": "超时后确认相同英文",
+    "same_english_repainted": "相同英文跨票据重新上屏",
+    "same_id_after_blank": "相同台词 ID 短时清空后恢复",
+    "same_pixels_reused": "相同视觉内容跳过重复绘制",
 }
 CANCEL_LABELS = {
     "session": "监听会话变更",
@@ -85,6 +92,13 @@ class Timing:
     match_ms: float = 0
     cold: bool = False
     outline_at: float | None = None
+    published_at: float | None = None
+    dispatch_at: float | None = None
+    layer_started_at: float | None = None
+    layer_submitted_at: float | None = None
+    surface_ms: float | None = None
+    layout_ms: float | None = None
+    window_ms: float | None = None
 
     @property
     def speculative(self):
@@ -116,11 +130,22 @@ class Timing:
             ),
             ("UI 至绘制完成", self.received_at, self.painted_at),
             ("绘制至提交完成", self.painted_at, self.presented_at),
+            ("发布至 UI 取用", self.published_at, self.received_at),
+            ("UI 取用至绘制调用", self.received_at, self.dispatch_at),
+            ("Win32 图层提交", self.layer_started_at, self.layer_submitted_at),
+            ("提交至可见", self.layer_submitted_at, self.presented_at),
         ):
             if start is not None and finish is not None and finish >= start:
                 stages[name] = (finish - start) * 1000
         if self.finished_at is not None:
             stages.update(OCR=self.ocr_ms, 匹配=self.match_ms)
+        for name, ms in (
+            ("图层位图分配", self.surface_ms),
+            ("文本布局与字形", self.layout_ms),
+            ("Win32 图层窗口创建", self.window_ms),
+        ):
+            if ms is not None:
+                stages[name] = ms
         return stages
 
 
@@ -153,6 +178,34 @@ class Latency:
         self.discards = defaultdict(int)
         self.displayed_turns = OrderedDict()
         self.first_shown = self.first_predicted = 0
+        self.last_caption = None
+        self.blank_at = None
+
+    def reset_display_history(self):
+        with self.lock:
+            self.last_caption = self.blank_at = None
+
+    def subtitle_presented(self, text, line_id, ticket, at, *, reused=False):
+        text = " ".join(text.split())
+        with self.lock:
+            if not text:
+                if self.last_caption and self.blank_at is None:
+                    self.blank_at = at
+                return
+            if self.last_caption:
+                previous_text, previous_id, previous_ticket = self.last_caption
+                if reused and previous_ticket != ticket:
+                    self.turns["same_pixels_reused"] += 1
+                if not reused and previous_text == text and previous_ticket != ticket:
+                    self.turns["same_english_repainted"] += 1
+                if not reused and self.blank_at is not None:
+                    gap = at - self.blank_at
+                    if previous_text == text and gap >= 0:
+                        self.samples["same_english_gap"].append({"空白时长": gap * 1000})
+                    if line_id and previous_id == line_id and 0 <= gap <= 1.0:
+                        self.turns["same_id_after_blank"] += 1
+            self.last_caption = (text, line_id, ticket)
+            self.blank_at = None
 
     def turn_event(self, reason):
         with self.lock:

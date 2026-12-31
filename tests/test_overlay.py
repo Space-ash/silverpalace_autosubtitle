@@ -1,5 +1,8 @@
 import ctypes
 import logging
+from dataclasses import replace
+from time import perf_counter
+from types import SimpleNamespace
 from zlib import crc32
 
 import numpy as np
@@ -7,9 +10,12 @@ import pytest
 import win32con as wc
 from PySide6.QtWidgets import QApplication
 
-from spas import overlay
+from spas import app, overlay
 from spas.geometry import Rect, Target
-from spas.pipeline import Ticket
+from spas.latency import Latency, Timing
+from spas.model import Line, Match
+from spas.pipeline import Result, Ticket
+from spas.reading import Reading
 from spas.worker import Session
 
 DOUBLE = (
@@ -113,3 +119,64 @@ def test_rapid_three_frames_and_reshow_after_true_hide(layer, caplog):
     assert not window.isVisible()
     window.display(target, DOUBLE)
     assert events[-2:] == [("submit", False, pixels(target, DOUBLE)), ("show", False)]
+
+
+def test_mock_layer_reuses_pixels_across_tickets_and_redraws_after_hide_or_resize(monkeypatch):
+    qt = QApplication.instance() or QApplication([])
+    window = overlay.Overlay()
+    window.hwnd = 1
+    rect = Rect(0, 0, 2560, 1440)
+    target = Target(1, 2, rect, rect, rect, "test", 96)
+    visible = True
+    submits = []
+
+    def show(*_):
+        nonlocal visible
+        visible = True
+
+    def hide(*_):
+        nonlocal visible
+        visible = False
+
+    monkeypatch.setattr(overlay.gui, "SetWindowPos", show)
+    monkeypatch.setattr(overlay.gui, "ShowWindow", hide)
+    monkeypatch.setattr(overlay.gui, "GetWindowLong", lambda *_: overlay.STYLES)
+    monkeypatch.setattr(window, "isVisible", lambda: visible)
+    monkeypatch.setattr(
+        overlay,
+        "submit_frame",
+        lambda _, box, frame: submits.append((box, bytes(frame.constBits()))),
+    )
+    session = Session(target, 2, 1)
+    first = Ticket(session, 1, 1, 1.0)
+    second = Ticket(session, 2, 2, 1.25)
+    assert window.display(target, SHORT, ticket=first)
+    original = window.frame
+    assert window.presentation is not None
+    panel = SimpleNamespace(overlay=window, latency=Latency(), last_measured_ticket=None)
+    start = perf_counter() - 0.1
+    timing = Timing(start, start, start, start)
+    result = Result(
+        first, Reading("测试", 1), Match("测试", 100, Line("1", "测试", SHORT)), 0, 0, timing
+    )
+    app.Panel.record_display(panel, result, start, start)
+    assert len(panel.latency.samples["shown"]) == 1
+    assert window.display(target, SHORT, ticket=second)
+    assert window.ticket is second and window.frame is original
+    assert window.reused and window.presentation is None and len(submits) == 1
+    app.Panel.record_display(panel, replace(result, ticket=second), perf_counter(), perf_counter())
+    assert len(panel.latency.samples["shown"]) == 1
+
+    window.hide("manual_hide")
+    assert window.frame is None and not visible
+    assert window.display(target, SHORT, ticket=second)
+    assert visible and window.presentation is not None and len(submits) == 2
+    assert submits[0] == submits[1]
+
+    smaller = replace(target, client=Rect(0, 0, 1920, 1080))
+    assert window.display(smaller, SHORT, ticket=second)
+    assert window.presentation is not None and len(submits) == 3
+    assert submits[-1] == (smaller.client.english, pixels(smaller, SHORT))
+    assert window.display(replace(smaller, dpi=144), SHORT, ticket=second)
+    assert window.presentation is not None and len(submits) == 4
+    qt.processEvents()

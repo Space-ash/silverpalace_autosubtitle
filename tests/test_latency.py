@@ -93,3 +93,45 @@ def test_static_false_prediction_and_unverified_visibility_are_separate():
     report = latency.report()
     assert "实际已上屏的静态误预测 1 次  ·  上屏后取消 2 次" in report
     assert "已验证准确率 0.0%" in report and "未验证比例 50.0%" in report
+
+
+def test_identical_cross_ticket_redraw_and_blank_are_counted_without_intentional_hidden_time():
+    latency = Latency()
+    latency.subtitle_presented("English caption", "1", "prediction", 1.0)
+    latency.subtitle_presented("English caption", "1", "recognition", 1.2, reused=True)
+    latency.subtitle_presented("English caption", "1", "recognition", 1.25, reused=True)
+    latency.subtitle_presented("", None, None, 1.3)
+    latency.subtitle_presented("", None, None, 1.35)
+    latency.subtitle_presented("English caption", "1", "retry", 1.5)
+    latency.reset_display_history()
+    latency.subtitle_presented("English caption", "1", "resume", 2.0)
+    assert latency.turns["same_pixels_reused"] == 1
+    assert latency.turns["same_id_after_blank"] == 1
+    assert latency.turns["same_english_repainted"] == 1
+    assert latency.samples["same_english_gap"][0]["空白时长"] == pytest.approx(200)
+    assert len(latency.samples["same_english_gap"]) == 1
+
+
+def test_render_metrics_distinguish_ui_wait_layout_window_and_win32_submission():
+    timing = Timing(
+        1,
+        1,
+        1,
+        1,
+        published_at=2,
+        received_at=2.1,
+        dispatch_at=2.12,
+        painted_at=2.2,
+        layout_ms=45,
+        surface_ms=11,
+        window_ms=20,
+        layer_started_at=2.22,
+        layer_submitted_at=2.24,
+        presented_at=2.25,
+    )
+    stages = timing.stages(timing.presented_at)
+    assert stages["发布至 UI 取用"] == pytest.approx(100)
+    assert stages["UI 取用至绘制调用"] == pytest.approx(20)
+    assert stages["文本布局与字形"] == 45 and stages["图层位图分配"] == 11
+    assert stages["Win32 图层窗口创建"] == 20
+    assert stages["Win32 图层提交"] == pytest.approx(20)

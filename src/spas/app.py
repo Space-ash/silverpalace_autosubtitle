@@ -81,7 +81,7 @@ class Panel(QWidget):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("SilverPalace AutoSubtitle · 0.1.0 · Phase 1E.5")
+        self.setWindowTitle("SilverPalace AutoSubtitle · 0.1.0 · Phase 1E.6")
         self.setMinimumWidth(610)
         self.resize(720, 730)
         self.setStyleSheet(STYLE)
@@ -370,7 +370,12 @@ class Panel(QWidget):
     def hide_subtitle(self, reason):
         self.rendered_ticket = None
         self.overlay.hide(reason)
-        self.retire_prediction(perf_counter())
+        now = perf_counter()
+        self.retire_prediction(now)
+        if reason == "display_error":
+            self.latency.subtitle_presented("", None, None, now)
+        else:
+            self.latency.reset_display_history()
 
     def retire_prediction(self, now):
         if self.visible_prediction:
@@ -389,15 +394,27 @@ class Panel(QWidget):
         if self.running and self.listener is not None:
             self.tick()
 
-    def record_display(self, result, received_at):
-        if result.timing is None or result.display_ticket == self.last_measured_ticket:
+    def record_display(self, result, received_at, published_at):
+        frame = self.overlay.presentation
+        if (
+            frame is None
+            or result.timing is None
+            or result.display_ticket == self.last_measured_ticket
+        ):
             return
         self.last_measured_ticket = result.display_ticket
         timing = replace(
             result.timing,
             received_at=received_at,
-            painted_at=self.overlay.painted_at,
-            presented_at=self.overlay.presented_at,
+            published_at=published_at,
+            dispatch_at=frame.dispatch_at,
+            painted_at=frame.painted_at,
+            layer_started_at=frame.layer_started_at,
+            layer_submitted_at=frame.layer_submitted_at,
+            presented_at=frame.presented_at,
+            surface_ms=frame.surface_ms,
+            layout_ms=frame.layout_ms,
+            window_ms=frame.window_ms,
         )
         if result.source == "prediction":
             kind = "prediction"
@@ -500,21 +517,33 @@ class Panel(QWidget):
                     ticket = display.display_ticket if display else None
                     context = f"session={self.generation} generation={state.generation} frame={snap.sequence}"
                     previous_ticket = self.rendered_ticket
-                    ok = self.overlay.display(target, text, ticket=ticket, context=context)
+                    previous_owner = self.overlay.ticket
+                    owner = display.ticket if display else None
+                    ok = self.overlay.display(target, text, ticket=owner, context=context)
+                    frame = self.overlay.presentation
+                    at = frame.presented_at if frame else perf_counter()
                     self.rendered_ticket = ticket if ok else None
                     if self.visible_prediction and (
                         not ok
                         or ticket != self.visible_prediction[0]
                         or display.source != "prediction"
                     ):
-                        self.retire_prediction(self.overlay.presented_at or perf_counter())
-                    if ok and ticket:
-                        self.record_display(display, received_at)
-                        if display.source == "prediction" and not self.visible_prediction:
-                            self.visible_prediction = (ticket, self.overlay.presented_at)
+                        self.retire_prediction(at)
+                    ownership_update = self.overlay.reused and owner != previous_owner
+                    if ok and (frame or ownership_update):
+                        line_id = display.match.line.id if display else None
+                        self.latency.subtitle_presented(
+                            text, line_id, owner, at, reused=self.overlay.reused
+                        )
+                    if ok and display:
+                        self.record_display(display, received_at, state.published_at)
+                        if frame and display.source == "prediction" and not self.visible_prediction:
+                            self.visible_prediction = (ticket, at)
                             self.latency.prediction_presented(ticket)
-                        elif display.source != "prediction":
-                            self.latency.caption_presented(ticket, fresh=ticket != previous_ticket)
+                        elif display.source != "prediction" and (frame or ownership_update):
+                            self.latency.caption_presented(
+                                ticket, fresh=bool(frame and ticket != previous_ticket)
+                            )
                     if not ok:
                         info.append("字幕样式异常")
                 if self.hotkeys.errors:
