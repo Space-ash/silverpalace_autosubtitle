@@ -14,7 +14,7 @@ from spas.database import Library, build
 from spas.detection import VisualChange, locate
 from spas.geometry import Rect, Target
 from spas.latency import Latency
-from spas.model import Position
+from spas.model import Match, Position
 from spas.pipeline import VERIFY_SECONDS, Pipeline, Result
 from spas.reading import Reading
 from spas.resolver import Resolver
@@ -248,6 +248,27 @@ def test_confirmed_old_reading_retracts_prediction_immediately_and_disarms_it(ru
     assert run.latency.predictions["attempted"] == 1
 
 
+def test_exact_old_body_can_restore_known_translation_when_new_lookup_is_ambiguous(run):
+    original = run.initial().display
+    run.frame(1)
+    assert run.frame(1).display.source == "prediction"
+    ticket = run.flow.ticket
+    run.pool.future.set_result(
+        Result(
+            ticket,
+            Reading(TEXT[0], 0.99),
+            Match("同文异译，无法消歧", 100, ambiguous=True),
+            40,
+            1,
+            ticket.timing,
+        )
+    )
+    state = run.frame(1)
+    assert state.display.source == "restored"
+    assert state.display.display_ticket == original.display_ticket
+    assert state.story.confirmed.position.path == "0"
+
+
 def test_display_stays_locked_during_ocr_miss_and_single_frame_dropout(run):
     current = run.initial().display
     run.frames += (np.zeros_like(run.frames[0]),)
@@ -260,6 +281,35 @@ def test_display_stays_locked_during_ocr_miss_and_single_frame_dropout(run):
     confirmed = run.frame(0)
     assert confirmed.display.display_ticket == current.display_ticket
     assert run.latency.turns["caption_held"] >= 1
+
+
+def test_raw_strokes_hold_caption_through_detector_failure_then_true_blank_clears(run, monkeypatch):
+    old = run.initial().display
+    monkeypatch.setattr(pipeline, "locate", lambda *args: None)
+    for _ in range(8):
+        assert run.frame(0).display is old
+    run.frames += (np.zeros_like(run.frames[0]),)
+    assert run.frame(5).display is old
+    assert run.frame(5).display is old
+    assert run.frame(5).display is old
+    assert run.frame(5).display is None
+    assert run.latency.turns["caption_cleared"] == 1
+
+
+def test_short_blank_then_same_verified_node_counts_unexpected_clear(run):
+    run.initial()
+    run.frames += (np.zeros_like(run.frames[0]),)
+    for _ in range(4):
+        state = run.frame(5)
+    assert state.display is None
+    run.frame(0)
+    run.frame(0)
+    run.ocr(0)
+    state = run.frame(0)
+    assert state.display.match.line.en == EN[0]
+    assert run.latency.turns["unexpected_clear"] == 1
+    assert run.latency.turns["dialogue_changed"] == 0
+    assert run.latency.turns["ocr_generations"] == 3
 
 
 def test_static_fifteen_seconds_with_moving_highlights_and_detector_jitter(run, monkeypatch):

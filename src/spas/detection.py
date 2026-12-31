@@ -107,17 +107,21 @@ def dialogue_rows(mask, gold, boxes, scale):
     return lines, labels[0] if len(labels) == 1 else None, rejected
 
 
-def locate(image, scale=None):
-    scale = scale if scale is not None else image.shape[0] / 144
-    b, g, r = cv2.split(image)
+def white_ink(b, g, r, scale):
     low = cv2.min(b, cv2.min(g, r))
     high = cv2.max(b, cv2.max(g, r))
     # Suppress flat bright areas. Text is pale with dark stroke or shadow.
     size = max(3, round(9 * scale) | 1)
     contrast = cv2.subtract(low, cv2.erode(low, np.ones((size, size), np.uint8)))
-    mask = (
+    return (
         cv2.inRange(low, 159, 255) & cv2.inRange(high - low, 0, 57) & cv2.inRange(contrast, 48, 255)
     )
+
+
+def locate(image, scale=None):
+    scale = scale if scale is not None else image.shape[0] / 144
+    b, g, r = cv2.split(image)
+    mask = white_ink(b, g, r, scale)
     gold = cv2.inRange(image, (72, 155, 175), (147, 220, 239)) & cv2.inRange(
         cv2.subtract(g, b), 56, 110
     )
@@ -182,11 +186,18 @@ def body_rows(region):
     return tuple(region.mask[y:bottom, x:right] for x, y, right, bottom in region.lines)
 
 
-def retains_body(old, new):
+def retains_body(old, new, image=None, scale=1):
     """Check old body strokes at their screen positions, ignoring the gold label."""
-    if old is None or new is None or old.mask.shape != new.mask.shape:
+    if old is None:
         return False
-    ink = new.ink if new.ink is not None else new.mask
+    if new is not None:
+        ink = new.ink if new.ink is not None else new.mask
+    elif image is not None:
+        ink = white_ink(*cv2.split(image), scale)
+    else:
+        return False
+    if old.mask.shape != ink.shape:
+        return False
     for (x, y, right, bottom), glyphs in zip(old.lines, body_rows(old), strict=True):
         shift = max(2, min(5, round((bottom - y) * 0.13)))
         left, top = max(0, x - shift), max(0, y - shift)

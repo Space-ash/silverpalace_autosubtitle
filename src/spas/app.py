@@ -403,6 +403,8 @@ class Panel(QWidget):
             kind = "prediction"
         elif result.source == "correction":
             kind = "correction"
+        elif result.source == "restored":
+            kind = "restore"
         elif timing.cold:
             kind = "cold"
         elif timing.attempt > 1:
@@ -413,7 +415,11 @@ class Panel(QWidget):
             kind = "visual"
         else:
             kind = "normal"
-        ticket = result.prediction_ticket or result.display_ticket
+        ticket = (
+            result.display_ticket
+            if kind == "restore"
+            else (result.prediction_ticket or result.display_ticket)
+        )
         turn = (ticket.session.generation, ticket.stream, ticket.generation)
         self.latency.record(kind, timing, timing.presented_at, result.ticket.trace_id, turn=turn)
 
@@ -493,6 +499,7 @@ class Panel(QWidget):
                     display = state.display if text else None
                     ticket = display.display_ticket if display else None
                     context = f"session={self.generation} generation={state.generation} frame={snap.sequence}"
+                    previous_ticket = self.rendered_ticket
                     ok = self.overlay.display(target, text, ticket=ticket, context=context)
                     self.rendered_ticket = ticket if ok else None
                     if self.visible_prediction and (
@@ -505,6 +512,9 @@ class Panel(QWidget):
                         self.record_display(display, received_at)
                         if display.source == "prediction" and not self.visible_prediction:
                             self.visible_prediction = (ticket, self.overlay.presented_at)
+                            self.latency.prediction_presented(ticket)
+                        elif display.source != "prediction":
+                            self.latency.caption_presented(ticket, fresh=ticket != previous_ticket)
                     if not ok:
                         info.append("字幕样式异常")
                 if self.hotkeys.errors:
