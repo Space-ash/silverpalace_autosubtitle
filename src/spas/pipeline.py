@@ -72,6 +72,11 @@ def evaluate(ticket, image, region, resolve, context, retry):
     middle = perf_counter()
     recognized = middle
     match = resolve(reading, context) if resolve else None
+    complete = reading
+    if resolve and (not match or not match.line) and (clean := reading.without_noise()):
+        candidate = resolve(clean, context)
+        if reliable(candidate, clean):
+            reading, match = clean, candidate
     ocr = middle - start
     if region.speaker and match and (match.ambiguous or match.needs_speaker):
         # Read the name only when it can change the outcome.
@@ -80,8 +85,12 @@ def evaluate(ticket, image, region, resolve, context, retry):
         recognized = perf_counter()
         ocr += recognized - before
         if name.confidence >= 0.9:
-            reading = replace(reading, speaker=name.text)
-            match = resolve(reading, context)
+            named = replace(reading, speaker=name.text)
+            match = resolve(named, context)
+            reading = named
+            if named.noise_removed and not reliable(match, named):
+                reading = replace(complete, speaker=name.text)
+                match = resolve(reading, context)
     loader = getattr(resolve, "load_scene", None)
     scene = (
         loader(match.position) if loader and reliable(match, reading) and match.position else None

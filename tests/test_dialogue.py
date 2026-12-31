@@ -5,12 +5,13 @@ import numpy as np
 import pytest
 from PIL import Image, ImageDraw, ImageFont
 
+from spas import pipeline
 from spas.detection import Gate, locate, same
 from spas.geometry import Rect, Target
 from spas.model import Line, Match
 from spas.ocr import sample_image
-from spas.pipeline import Pipeline, Result
-from spas.reading import Reading, read_region
+from spas.pipeline import Pipeline, Result, Ticket
+from spas.reading import Reading, Row, read_region
 from spas.worker import Session, Snapshot
 
 
@@ -38,6 +39,42 @@ def test_name_and_body_and_background():
     reading = read_region(image, region)
     assert reading.text == "今晚的月亮很美"
     assert reading.speaker == "小禾"
+
+
+def test_centered_highlight_above_named_dialogue_is_excluded():
+    clean = strip(text="请先把桌上的信交给那位守夜人")
+    noisy = clean.copy()
+    noisy[42:46, 881:911] = 240
+    noisy[37:51, 894:898] = 240
+    presented = locate(noisy, 1)
+    assert len(presented.lines) == 1 and presented.speaker
+    assert presented.rejected_rows == 1 and same(locate(clean, 1), presented)
+    reading = read_region(noisy, presented)
+    assert reading.text == "请先把桌上的信交给那位守夜人"
+    assert reading.speaker == "小禾" and reading.confidence > 0.9
+
+
+@pytest.mark.parametrize("score", [93, 100])
+def test_noisy_first_ocr_row_is_only_removed_for_exact_match(monkeypatch, score):
+    image = strip(second="明天再见吧")
+    region = locate(image)
+    bad = Row((880, 77, 900, 91), "P", 0.26)
+    good = Row((700, 110, 1040, 140), "请审查桌上的信件。", 0.997)
+    noisy = Reading(bad.text + good.text, bad.confidence, rows=(bad, good))
+    monkeypatch.setattr(pipeline, "read_region", lambda *args, **kwargs: noisy)
+    rect = Rect(0, 0, 2560, 1440)
+    session = Session(Target(1, 2, rect, rect, rect, "fixture", 96), 2, 1)
+    line = Line("1", good.text, "Please review the letter.")
+
+    def resolve(reading, _):
+        if reading.text == good.text:
+            return Match("fixture", score, line)
+        return Match("OCR 置信度不足", retry=True)
+
+    outcome = pipeline.evaluate(Ticket(session, 1, 1, 1), image, region, resolve, None, False)
+    assert outcome.reading.rows == (bad, good)
+    assert outcome.reading.noise_removed == (score == 100)
+    assert outcome.match.line == (line if score == 100 else None)
 
 
 def test_gate_retry_and_stability():
