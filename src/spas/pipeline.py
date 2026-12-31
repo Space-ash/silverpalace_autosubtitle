@@ -388,7 +388,7 @@ class Pipeline:
             return False
         previous = self.tracker.confirmed_node.line
         old_zh = normalize(expand(previous.zh, self.tracker.player, self.tracker.gender))
-        return normalize(result.reading.text) != old_zh
+        return normalize(result.match.line.zh) != old_zh
 
     def accept(self, result, snap, now):
         hit = result.match
@@ -397,8 +397,7 @@ class Pipeline:
                 ticket, _ = self.pending
                 expected = self.tracker.predicted_node.line
                 correct = (
-                    normalize(expected.zh) == normalize(result.reading.text)
-                    and expected.en == hit.line.en
+                    normalize(expected.zh) == normalize(hit.line.zh) and expected.en == hit.line.en
                 )
                 self.finish_prediction("correct" if correct else "corrected", now)
                 result = replace(

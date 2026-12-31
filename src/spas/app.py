@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 from .capture import BACKENDS
-from .controls import Calibration, Hotkeys
+from .controls import GENDERS, Calibration, Hotkeys
 from .database import DB_VERSION, Library, build, default_path
 from .game import foreground, list_windows
 from .latency import Latency
@@ -288,7 +288,7 @@ class Panel(QWidget):
                 self.last_measured_ticket = None
                 self.debug.setPlainText("等待中文对白…")
                 self.tabs.setCurrentIndex(0)
-                gender = ("", "M", "F")[self.calibration.gender.currentIndex()]
+                gender = GENDERS[self.calibration.gender.currentIndex()]
                 self.listener = Listener(
                     self.worker,
                     Resolver(player=self.calibration.player.text().strip(), gender=gender),

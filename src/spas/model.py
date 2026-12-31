@@ -29,6 +29,7 @@ class Line:
     speaker: str = ""
     scene: str = ""
     position: Position | None = None
+    speaker_id: str = ""
 
 
 @dataclass(frozen=True)

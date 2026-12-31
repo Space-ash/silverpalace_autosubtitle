@@ -4,8 +4,12 @@ import ctypes
 from ctypes import wintypes
 from typing import ClassVar
 
-from PySide6.QtCore import QAbstractNativeEventFilter
+from PySide6.QtCore import QAbstractNativeEventFilter, QSettings
 from PySide6.QtWidgets import QApplication, QComboBox, QFormLayout, QLineEdit, QSpinBox, QWidget
+
+from .database import default_path
+
+GENDERS = ("", "M", "F")
 
 
 class Hotkeys(QAbstractNativeEventFilter):
@@ -59,8 +63,13 @@ class Hotkeys(QAbstractNativeEventFilter):
 
 
 class Calibration(QWidget):
-    def __init__(self):
+    def __init__(self, settings=None):
         super().__init__()
+        self.settings = (
+            settings
+            if settings is not None
+            else QSettings(str(default_path().with_name("config.ini")), QSettings.IniFormat)
+        )
         form = QFormLayout(self)
         form.setContentsMargins(0, 0, 0, 0)
         self.width_pct = QSpinBox()
@@ -81,11 +90,21 @@ class Calibration(QWidget):
             form.addRow(title, box)
         self.player = QLineEdit()
         self.player.setMaxLength(48)
-        self.player.setPlaceholderText("选填，仅用于本次姓名占位符匹配")
+        self.player.setPlaceholderText("选填，仅保存在本机")
+        self.player.setText(self.settings.value("player/name", "", type=str))
         form.addRow("玩家名", self.player)
         self.gender = QComboBox()
         self.gender.addItems(["未指定", "男", "女"])
+        gender = self.settings.value("player/gender", "", type=str)
+        self.gender.setCurrentIndex(GENDERS.index(gender) if gender in GENDERS else 0)
         form.addRow("主角性别", self.gender)
+        self.player.editingFinished.connect(self.save_player)
+        self.gender.currentIndexChanged.connect(self.save_player)
+
+    def save_player(self):
+        self.settings.setValue("player/name", self.player.text().strip())
+        self.settings.setValue("player/gender", GENDERS[self.gender.currentIndex()])
+        self.settings.sync()
 
     def crop(self, client):
         return client.region(

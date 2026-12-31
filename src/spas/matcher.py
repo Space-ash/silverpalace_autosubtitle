@@ -1,4 +1,5 @@
 import re
+import unicodedata
 from dataclasses import replace
 
 from rapidfuzz import fuzz, process
@@ -24,7 +25,7 @@ def lookup(zh, confidence, lines=SAMPLE, speaker="", player=""):
         for row in lines
         if (player or "{name}" not in row.zh)
         and normalize(row.zh.replace("{name}", player)) == normalize(zh)
-        and (not speaker or normalize(row.speaker) == normalize(speaker))
+        and (not speaker or speaker_key(speaker) in speaker_aliases(row, player, ""))
     ]
     if not hits:
         return None, "样本未命中"
@@ -51,16 +52,64 @@ def expand(text, player, gender):
     return text
 
 
+PLAYER_MARKERS = ("{PlayerName}", "{name}")
+DETECTIVE_TITLES = ("侦探", "detective")
+
+
+def speaker_key(name):
+    value = unicodedata.normalize("NFKC", name).casefold()
+    return "".join(
+        ch for ch in value if not ch.isspace() and unicodedata.category(ch)[0] not in "PC"
+    )
+
+
+def speaker_aliases(line, player, gender):
+    name = expand(line.speaker, player, gender)
+    aliases = set()
+    if name and "{" not in name and "<" not in name:
+        aliases.add(speaker_key(name))
+    if line.speaker_id == "1" or any(marker in line.speaker for marker in PLAYER_MARKERS):
+        aliases.update(DETECTIVE_TITLES)
+        if player:
+            key = speaker_key(player)
+            if key:
+                aliases.add(key)
+                for title in DETECTIVE_TITLES:
+                    aliases.update((key + title, title + key))
+    return aliases
+
+
 class Matcher:
     def __init__(self, catalog, player="", gender=""):
         self.catalog = catalog
         self.player = player
         self.gender = gender
         self.templates = {}
+        self.fixed_templates = []
         for item in catalog.templates():
             zh = expand(item.zh, player, gender)
             if "{" not in zh and "<" not in zh:
-                self.templates.setdefault(normalize(zh), []).append(replace(item, zh=zh))
+                row = replace(item, zh=zh)
+                self.templates.setdefault(normalize(zh), []).append(row)
+                parts = self.fixed_parts(item)
+                if parts:
+                    self.fixed_templates.append((parts, row))
+
+    def fixed_parts(self, row):
+        source = expand(row.zh, "", self.gender)
+        for marker in PLAYER_MARKERS:
+            if self.player and source.count(marker) == 1:
+                start, end = map(normalize, source.split(marker))
+                if len(start) + len(end) >= 5 and not any(c in start + end for c in "{<"):
+                    return start, end
+        return None
+
+    def verifies_template(self, key, parts):
+        start, end = parts
+        if len(key) <= len(start) + len(end) or not key.startswith(start) or not key.endswith(end):
+            return False
+        middle = key[len(start) : len(key) - len(end)]
+        return len(middle) <= 48 and speaker_key(middle) == speaker_key(self.player)
 
     def resolve(self, text, confidence, speaker="", scene=None, *, story=None):
         key = normalize(text)
@@ -72,18 +121,30 @@ class Matcher:
             normalize(expand(option, self.player, self.gender)) == key for option in story.options
         ):
             return Match("等待选项后的对白", choice_visible=True)
+        name = speaker_key(speaker)
         branches = (
             [
-                row
+                replace(row, zh=zh)
                 for row in story.branches
-                if normalize(expand(row.zh, self.player, self.gender)) == key
+                if (zh := expand(row.zh, self.player, self.gender))
+                and (
+                    normalize(zh) == key
+                    or (
+                        confidence >= 0.94
+                        and (parts := self.fixed_parts(row))
+                        and self.verifies_template(key, parts)
+                    )
+                )
+                and (not name or name in speaker_aliases(row, self.player, self.gender))
             ]
             if story
             else []
         )
-        if speaker:
-            branches = [row for row in branches if normalize(row.speaker) == normalize(speaker)]
         rows = branches or (self.catalog.find(key) + self.templates.get(key, []))
+        if not rows and confidence >= 0.94:
+            rows = [
+                row for parts, row in self.fixed_templates if self.verifies_template(key, parts)
+            ]
         reason = "精确匹配"
         score = 100.0
         if not rows:
@@ -109,13 +170,24 @@ class Matcher:
             reason = "模糊匹配"
         if not rows:
             return Match("未命中", score)
-        needs_speaker = bool(branches or len({normalize(r.speaker) for r in rows}) > 1)
-        if speaker:
-            named = [r for r in rows if normalize(r.speaker) == normalize(speaker)]
+        needs_speaker = bool(
+            branches or len({(r.speaker_id, speaker_key(r.speaker)) for r in rows}) > 1
+        )
+        if name:
+            named = [r for r in rows if name in speaker_aliases(r, self.player, self.gender)]
             if named and len(rows) > 1:
                 rows = named
                 reason += " · 说话人"
-            elif not named and any(r.speaker for r in rows):
+            elif (
+                not named
+                and any(r.speaker for r in rows)
+                and not (
+                    score == 100
+                    and len(rows) == 1
+                    and any(marker in rows[0].speaker for marker in PLAYER_MARKERS)
+                    and not self.player
+                )
+            ):
                 return Match("说话人与候选冲突", score)
         if branches:
             reason += " · 分支首句"

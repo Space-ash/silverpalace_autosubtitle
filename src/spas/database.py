@@ -175,14 +175,14 @@ class Library:
     def find(self, key):
         rows = self.db.execute(
             """
-            SELECT t.id,t.zh,t.en,s.zh,o.scene,o.task,o.path
+            SELECT t.id,t.zh,t.en,s.zh,o.scene,o.task,o.path,o.speaker
             FROM texts t JOIN occurrences o ON o.text_id=t.id
             JOIN speakers s ON o.speaker=s.id WHERE t.norm=?""",
             (key,),
         )
         return [
-            Line(tid, zh, en, speaker, scene, Position(task, scene, path))
-            for tid, zh, en, speaker, scene, task, path in rows
+            Line(tid, zh, en, speaker, scene, Position(task, scene, path), speaker_id)
+            for tid, zh, en, speaker, scene, task, path, speaker_id in rows
         ]
 
     def load_scene(self, task, scene):
@@ -200,7 +200,7 @@ class Library:
             edges[source].append(target)
         rows = self.db.execute(
             """
-            SELECT n.path,n.kind,n.node,n.details,t.id,t.zh,t.en,s.zh
+            SELECT n.path,n.kind,n.node,n.details,t.id,t.zh,t.en,s.zh,o.speaker
             FROM story_nodes n LEFT JOIN occurrences o USING(task,scene,path)
             LEFT JOIN texts t ON o.text_id=t.id LEFT JOIN speakers s ON o.speaker=s.id
             WHERE n.task=? AND n.scene=? ORDER BY n.ordinal
@@ -208,9 +208,11 @@ class Library:
             (task, scene),
         )
         nodes = {}
-        for path, kind, node, details, tid, zh, en, speaker in rows:
+        for path, kind, node, details, tid, zh, en, speaker, speaker_id in rows:
             position = Position(task, scene, path)
-            line = Line(tid, zh, en, speaker, scene, position) if tid is not None else None
+            line = (
+                Line(tid, zh, en, speaker, scene, position, speaker_id) if tid is not None else None
+            )
             nodes[path] = StoryNode(
                 position, Kind(kind), node, line, tuple(edges[path]), json.loads(details)
             )
