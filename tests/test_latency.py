@@ -49,3 +49,22 @@ def test_cold_counts_toward_all_shown_without_entering_normal_distribution():
     assert "全部上屏  ·  1 条" in report
     assert "冷启动识别  ·  1 条" in report
     assert "常规识别  ·  0 条" in report
+
+
+def test_prediction_without_ocr_timestamps_has_no_uptime_duration():
+    timing = Timing(5204.2, 5204.21, 5204.3, 5204.4, received_at=5204.503, presented_at=5204.51)
+    stages = timing.stages(timing.presented_at, "prediction")
+    assert "确认/OCR 至 UI" not in stages
+    assert stages["预测请求至 UI"] == pytest.approx(103)
+    assert stages["变化至上屏"] == pytest.approx(310)
+    assert "OCR" not in stages
+
+
+def test_actual_first_display_share_excludes_second_display_of_corrected_turn():
+    timing = Timing(1.0, 1.01, 1.2, 1.21, presented_at=2.0)
+    latency = Latency()
+    latency.record("prediction", timing, 2.0, "first", turn=(1, 1, 1))
+    latency.record("correction", timing, 2.0, "corrected", turn=(1, 1, 1))
+    latency.record("correction", timing, 2.0, "first OCR", turn=(1, 1, 2))
+    assert "预测实际首次上屏占比 50.0%（1/2）" in latency.report()
+    assert "OCR 首次上屏  ·  1 条" in latency.report()

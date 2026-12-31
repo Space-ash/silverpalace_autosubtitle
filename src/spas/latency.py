@@ -25,6 +25,34 @@ CATEGORIES = (
     ("warmup", "后台预热"),
 )
 EarlySource = Literal["visual"]
+TURN_LABELS = {
+    "position_confirmed": "已确认剧情位置",
+    "unique_successor": "具有唯一合法对白后继",
+    "no_context": "无剧情上下文",
+    "position_unresolved": "有场景但位置待确认",
+    "branch_blocked": "选项或分支禁止预测",
+    "other_boundary": "其他不可预测后继",
+    "visual_unstable": "视觉轮廓不稳定",
+    "detection_noise": "背景噪声或检测失败",
+    "text_disappeared": "文字消失",
+    "position_lost": "剧情定位失效",
+}
+CANCEL_LABELS = {
+    "session": "监听会话变更",
+    "stream": "捕获流变更",
+    "capture": "采集不可用",
+    "text_disappeared": "文字消失",
+    "outline_changed": "轮廓再次切换",
+    "timeout": "OCR 验证超时",
+}
+DISCARD_LABELS = {
+    "obsolete": "过期 obsolete",
+    "low_confidence": "低置信度",
+    "conflict": "候选冲突",
+    "unmatched": "未命中",
+    "validation_retry": "验证重试",
+    "error": "OCR 异常",
+}
 
 
 @dataclass(frozen=True)
@@ -52,9 +80,14 @@ class Timing:
     def speculative(self):
         return self.early_source is not None
 
-    def stages(self, end):
+    def stages(self, end, kind=None):
         outcome = "上屏" if self.presented_at is not None else "丢弃"
+        if kind == "correction":
+            outcome = "纠正上屏"
         stages = {f"变化至{outcome}": (end - self.changed_at) * 1000, "读取": self.read_ms}
+        ocr_ready = None
+        if self.confirmed_at is not None and self.finished_at is not None:
+            ocr_ready = max(self.confirmed_at, self.finished_at)
         for name, start, finish in (
             ("采样至检测", self.changed_at, self.detected_at),
             ("变化至候选", self.changed_at, self.candidate_at),
@@ -63,9 +96,10 @@ class Timing:
             ("候选至提交", self.candidate_at, self.submitted_at),
             ("OCR 排队", self.submitted_at, self.started_at),
             ("候选至确认", self.candidate_at, self.confirmed_at),
+            ("确认/OCR 至 UI", ocr_ready, self.received_at),
             (
-                "确认/OCR 至 UI",
-                max(self.confirmed_at or 0, self.finished_at or 0),
+                "预测请求至 UI",
+                self.submitted_at if kind == "prediction" else None,
                 self.received_at,
             ),
             ("UI 至绘制完成", self.received_at, self.painted_at),
@@ -92,6 +126,21 @@ class Latency:
         self.predictions = defaultdict(int)
         self.outcomes = OrderedDict()
         self.removed = OrderedDict()
+        self.turns = defaultdict(int)
+        self.cancellations = defaultdict(int)
+        self.discards = defaultdict(int)
+        self.displayed_turns = OrderedDict()
+        self.first_shown = self.first_predicted = 0
+
+    def turn_event(self, reason):
+        with self.lock:
+            self.turns[reason] += 1
+
+    def ocr_discard(self, reason, *, validating=False):
+        with self.lock:
+            self.discards[reason] += 1
+            if validating:
+                self.discards["validation_retry"] += 1
 
     def prediction_eligible(self):
         with self.lock:
@@ -101,12 +150,14 @@ class Latency:
         with self.lock:
             self.predictions["attempted"] += 1
 
-    def prediction_finished(self, ticket, outcome, now):
+    def prediction_finished(self, ticket, outcome, now, reason=None):
         with self.lock:
             self.predictions[outcome] += 1
+            if reason:
+                self.cancellations[reason] += 1
             if outcome != "unverified":
                 self.samples["confirmation"].append(
-                    {"变化至确认": (now - ticket.timing.changed_at) * 1000}
+                    {"变化至 OCR 最终确认": (now - ticket.timing.changed_at) * 1000}
                 )
             duration = self.removed.pop(ticket, None)
             if duration is None:
@@ -133,16 +184,21 @@ class Latency:
         with self.lock:
             self.early_submissions[source] += 1
 
-    def record(self, kind, timing, end, key):
-        stages = timing.stages(end)
+    def record(self, kind, timing, end, key, *, turn=None):
+        stages = timing.stages(end, kind)
         trace.debug("latency %s kind=%s timing=%r stages_ms=%r", key, kind, timing, stages)
         with self.lock:
             self.samples[kind].append(stages)
             if timing.presented_at is not None:
                 self.last = stages
                 self.samples["shown"].append(stages)
-                if kind not in ("prediction", "correction"):
-                    self.samples["ocr_first"].append(stages)
+                if turn is None or turn not in self.displayed_turns:
+                    if turn is not None:
+                        self.remember(self.displayed_turns, turn, True)
+                    self.first_shown += 1
+                    self.first_predicted += int(kind == "prediction")
+                    if kind != "prediction":
+                        self.samples["ocr_first"].append(stages)
 
     def warmup(self, milliseconds):
         trace.debug("warmup ms=%.1f", milliseconds)
@@ -155,15 +211,46 @@ class Latency:
             last = self.last
             visual = self.early_submissions["visual"]
             counts = self.predictions.copy()
+            turns, cancels, discards = (
+                self.turns.copy(),
+                self.cancellations.copy(),
+                self.discards.copy(),
+            )
+            first_shown, first_predicted = self.first_shown, self.first_predicted
         eligible, attempted = counts["eligible"], counts["attempted"]
-        coverage = f"{attempted / eligible:.1%}" if eligible else "—"
+        finished = counts["correct"] + counts["corrected"] + counts["unverified"]
+
+        def ratio(numerator, denominator):
+            return f"{numerator / denominator:.1%}" if denominator else "—"
+
+        def breakdown(labels, values):
+            return "  ·  ".join(f"{title} {values[key]} 次" for key, title in labels.items())
+
         lines = [
             f"画面提前 OCR 提交 {visual} 次",
-            f"允许预测 {eligible} 次  ·  实际预测 {attempted} 次  ·  覆盖率 {coverage}",
+            (
+                f"允许预测 {eligible} 次  ·  实际发起 {attempted} 次"
+                f"  ·  发起比例 {ratio(attempted, eligible)}"
+            ),
+            (
+                f"预测实际首次上屏占比 {ratio(first_predicted, first_shown)}"
+                f"（{first_predicted}/{first_shown}）"
+            ),
             (
                 f"正确 {counts['correct']} 次  ·  错误及纠正 {counts['corrected']} 次"
                 f"  ·  未验证 {counts['unverified']} 次"
             ),
+            (
+                f"已结束预测正确率 {ratio(counts['correct'], finished)}"
+                f"  ·  未验证率 {ratio(counts['unverified'], finished)}"
+            ),
+            "",
+            "换句与定位",
+            breakdown(TURN_LABELS, turns),
+            f"待验证预测取消 {sum(cancels.values())} 次",
+            breakdown(CANCEL_LABELS, cancels),
+            "OCR 丢弃与重试（按尝试计数）",
+            breakdown(DISCARD_LABELS, discards),
             "",
             "最近一次上屏",
         ]

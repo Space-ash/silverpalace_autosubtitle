@@ -13,6 +13,7 @@ from .matcher import expand
 from .model import Match, normalize
 from .ocr import engine, warmup
 from .reading import Reading, read_region
+from .story_graph import Kind
 from .worker import Session, Snapshot
 
 trace = logging.getLogger("spas.subtitle.pipeline")
@@ -46,6 +47,7 @@ class Result:
     source: str = "ocr"
     presentation: Ticket | None = None
     scene: dict | None = None
+    prediction_ticket: Ticket | None = None
 
     @property
     def display_ticket(self):
@@ -121,6 +123,15 @@ def evaluate(ticket, image, region, resolve, context, retry):
     return result
 
 
+def discard_reason(result):
+    hit = result.match
+    if result.reading.confidence < 0.80 or (hit and hit.reason == "OCR 置信度不足"):
+        return "low_confidence"
+    if hit and (hit.ambiguous or "冲突" in hit.reason or hit.reason == "相似候选分差不足"):
+        return "conflict"
+    return "unmatched"
+
+
 class Pipeline:
     def __init__(self, pool, resolve=None, latency=None, wake=None, *, predict=False, burst=None):
         self.pool = pool
@@ -136,11 +147,16 @@ class Pipeline:
         self.job = None
         self.ticket = None
         self.discarded = 0
+        self.turn_events = set()
+        self.session = None
         self.reset(None, 0, 0)
 
     def reset(self, session, stream, now):
-        self.finish_prediction("unverified", now)
-        self.tracker.invalidate()
+        self.finish_prediction(
+            "unverified", now, "session" if session != self.session else "stream"
+        )
+        self.invalidate_position()
+        self.turn_events.clear()
         trace.debug("session session=%s", session.generation if session else "-")
         self.session = session
         self.stream = stream
@@ -160,6 +176,29 @@ class Pipeline:
             discarded=self.discarded,
             stream=stream,
         )
+
+    def turn_event(self, reason):
+        if self.latency and reason not in self.turn_events:
+            self.latency.turn_event(reason)
+            self.turn_events.add(reason)
+
+    def invalidate_position(self):
+        if self.tracker.confirmed_node:
+            self.turn_event("position_lost")
+        self.tracker.invalidate()
+
+    def measure_turn_context(self):
+        story = self.tracker.status()
+        if story.confirmed and story.confirmed.kind == story.next_kind == Kind.LINEAR:
+            self.turn_event("unique_successor")
+        elif self.tracker.context is None:
+            self.turn_event("no_context")
+        elif self.tracker.confirmed_node is None:
+            self.turn_event("position_unresolved")
+        elif story.next_kind in (Kind.CHOICE, Kind.BRANCH, Kind.CONDITION):
+            self.turn_event("branch_blocked")
+        else:
+            self.turn_event("other_boundary")
 
     def update(self, status, result=None):
         self.state = State(
@@ -182,20 +221,30 @@ class Pipeline:
         if snap.image is None or not self.session or now - snap.timestamp > 2:
             self.frame = self.region = None
             self.gate.observe(None, now)
-            self.finish_prediction("unverified", now)
-            self.tracker.invalidate()
+            self.finish_prediction("unverified", now, "capture")
+            self.invalidate_position()
             self.visual.anchor(None)
             self.update(snap.status)
         elif frame != self.frame:
             self.frame = frame
             self.region = locate(snap.image, self.session.target.client.h / 1440)
             self.gate.observe(self.region, snap.timestamp)
+            if self.region is None or self.region.rejected_rows:
+                self.turn_event("detection_noise")
+            if previous != self.gate.generation:
+                if self.region is None:
+                    self.turn_event("text_disappeared")
+                elif not self.pending:
+                    self.measure_turn_context()
             if self.pending and previous != self.gate.generation:
-                self.finish_prediction("unverified", now)
-                self.tracker.invalidate()
+                reason = "text_disappeared" if self.region is None else "outline_changed"
+                self.finish_prediction("unverified", now, reason)
+                self.invalidate_position()
             if self.visual.reference is not self.gate.reference:
                 captured_at = snap.captured_at if snap.captured_at is not None else snap.timestamp
                 burst, visual_change = self.visual.observe(self.region, captured_at)
+                if self.visual.uncertain:
+                    self.turn_event("visual_unstable")
                 if burst and self.burst:
                     self.burst(self.session, now)
             if self.region is None:
@@ -235,14 +284,14 @@ class Pipeline:
         elif now - self.absence_since >= 2:
             context = self.tracker.context
             if not (context and (context.branches or context.options)):
-                self.tracker.invalidate()
+                self.invalidate_position()
                 self.visual.anchor(None)
                 self.update(self.state.status)
         if self.gate.reference is None:
             self.changed_at = self.detected_at = None
         if self.pending and now >= self.pending[1]:
-            self.finish_prediction("unverified", now)
-            self.tracker.invalidate()
+            self.finish_prediction("unverified", now, "timeout")
+            self.invalidate_position()
             self.gate.retry_without_speculation()
             self.update("预测验证超时 · 等待 OCR")
         if visual_change is not None:
@@ -272,7 +321,11 @@ class Pipeline:
                     and (not result.match.line or result.match.score < 100)
                 )
             ):
-                self.record_discard(timing, "speculation_unconfirmed_by_ocr")
+                self.record_discard(
+                    timing,
+                    "error" if error else discard_reason(result),
+                    validating=bool(self.pending),
+                )
                 self.discarded += 1
                 self.gate.retry_without_speculation()
                 self.update("使用稳定画面重识别", self.state.result if self.pending else None)
@@ -284,7 +337,7 @@ class Pipeline:
                 )
                 self.gate.retry(now)
             elif self.pending and not self.verifies_new_line(result):
-                self.record_discard(timing, "prediction_needs_retry")
+                self.record_discard(timing, discard_reason(result), validating=True)
                 self.gate.retry(now)
                 self.update("预测待验证 · 等待清晰 OCR", self.state.result)
             else:
@@ -383,14 +436,14 @@ class Pipeline:
         trace.debug("prediction %s position=%s", ticket.trace_id, following.position)
         self.update(hit.reason, result)
 
-    def finish_prediction(self, outcome, now):
+    def finish_prediction(self, outcome, now, reason=None):
         if self.pending:
             ticket, _ = self.pending
             self.pending = None
             self.tracker.predicted_node = None
             trace.debug("prediction_%s %s", outcome, ticket.trace_id)
             if self.latency:
-                self.latency.prediction_finished(ticket, outcome, now)
+                self.latency.prediction_finished(ticket, outcome, now, reason)
 
     def verifies_new_line(self, result):
         if not reliable(result.match, result.reading):
@@ -401,6 +454,8 @@ class Pipeline:
 
     def accept(self, result, snap, now):
         hit = result.match
+        if result.reading.noise_removed:
+            self.turn_event("detection_noise")
         if hit and hit.line:
             if self.pending:
                 ticket, _ = self.pending
@@ -413,6 +468,10 @@ class Pipeline:
                     result,
                     source="verified" if correct else "correction",
                     presentation=ticket if correct else None,
+                    prediction_ticket=ticket,
+                    timing=replace(result.timing, changed_at=ticket.timing.changed_at)
+                    if result.timing
+                    else None,
                 )
             trusted = reliable(hit, result.reading)
             self.tracker.confirm(
@@ -420,6 +479,9 @@ class Pipeline:
                 result.scene or {},
                 hit.scene_key if trusted else None,
             )
+            if self.tracker.confirmed_node:
+                self.turn_event("position_confirmed")
+            self.turn_events.clear()
             self.visual.anchor(self.gate.reference)
             self.changed_at = self.detected_at = None
             trace.debug(
@@ -433,13 +495,16 @@ class Pipeline:
                 self.tracker.context
                 and (self.tracker.context.options or self.tracker.context.branches)
             ):
-                self.tracker.invalidate()
-            self.record_discard(result.timing, "unmatched")
+                self.invalidate_position()
+            if not (hit and hit.choice_visible):
+                self.record_discard(result.timing, discard_reason(result))
             if (hit and hit.retry) or (not hit and result.reading.confidence < 0.85):
                 self.gate.retry(now)
         self.update(hit.reason if hit else "已识别", result)
 
-    def record_discard(self, timing, reason):
+    def record_discard(self, timing, reason, *, validating=False):
+        if self.latency:
+            self.latency.ocr_discard(reason, validating=validating)
         if timing is not None and self.latency is not None:
             self.latency.record(
                 "discard", timing, perf_counter(), f"{self.ticket.trace_id} {reason}"

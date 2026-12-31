@@ -407,7 +407,9 @@ class Panel(QWidget):
             kind = "visual"
         else:
             kind = "normal"
-        self.latency.record(kind, timing, timing.presented_at, result.ticket.trace_id)
+        ticket = result.prediction_ticket or result.display_ticket
+        turn = (ticket.session.generation, ticket.stream, ticket.generation)
+        self.latency.record(kind, timing, timing.presented_at, result.ticket.trace_id, turn=turn)
 
     def tick(self):
         self.check_ocr()
