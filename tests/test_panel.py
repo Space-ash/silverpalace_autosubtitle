@@ -55,36 +55,31 @@ def test_panel_modes_and_restore(monkeypatch):
         qt.processEvents()
 
 
-def test_panel_waits_for_latest_frame_before_showing_new_result(monkeypatch):
-    qt = QApplication.instance() or QApplication([])
-    monkeypatch.setattr(app, "list_windows", list)
-    panel = app.Panel()
-    try:
-        panel.timer.stop()
-        rect = Rect(0, 0, 2560, 1440)
-        session = Session(Target(1, 2, rect, rect, rect, "demo", 96), 0, 1)
-        ticket = Ticket(session, 1, 1, 1.0)
-        result = Result(
-            ticket,
-            Reading("我们明天再见", 0.99),
-            Match("精确匹配", 100, Line("demo", "我们明天再见", "See you tomorrow.")),
-            20,
-            1,
-        )
-        frame = Snapshot(session, 3, timestamp=1.2, image=np.zeros((10, 10, 3)))
-        panel.listener = SimpleNamespace(
-            latest=State(session, 1, "精确匹配", result, observed_at=1.1)
-        )
-        assert panel.dialogue(frame, panel.listener.latest, []) == ""
-        panel.listener.latest = State(session, 1, "精确匹配", result, observed_at=1.2)
-        assert panel.dialogue(frame, panel.listener.latest, []) == "See you tomorrow."
-        assert "我们明天再见" in panel.debug.toPlainText()
-        panel.listener.latest = State(session, 2, "等待文字稳定", result, observed_at=1.2)
-        assert panel.dialogue(frame, panel.listener.latest, []) == ""
-    finally:
-        panel.listener = None
-        panel.close()
-        qt.processEvents()
+def test_panel_waits_for_fresh_display_and_keeps_an_older_confirmed_generation():
+    messages = []
+    panel = SimpleNamespace(
+        rendered_ticket=None, last_ticket=None, debug=SimpleNamespace(setPlainText=messages.append)
+    )
+    rect = Rect(0, 0, 2560, 1440)
+    session = Session(Target(1, 2, rect, rect, rect, "demo", 96), 0, 1)
+    ticket = Ticket(session, 1, 1, 1.0)
+    result = Result(
+        ticket,
+        Reading("我们明天再见", 0.99),
+        Match("精确匹配", 100, Line("demo", "我们明天再见", "See you tomorrow.")),
+        20,
+        1,
+    )
+    frame = Snapshot(session, 3, timestamp=1.2, image=np.zeros((10, 10, 3)))
+    stale = State(session, 1, "精确匹配", result, observed_at=1.1, display=result)
+    assert app.Panel.dialogue(panel, frame, stale, []) is None
+    ready = State(session, 1, "精确匹配", result, observed_at=1.2, display=result)
+    assert app.Panel.dialogue(panel, frame, ready, []) == "See you tomorrow."
+    assert "我们明天再见" in messages[-1]
+    waiting = State(session, 2, "等待文字稳定", observed_at=1.2, display=result)
+    assert app.Panel.dialogue(panel, frame, waiting, []) == "See you tomorrow."
+    cleared = State(session, 2, "无对白", observed_at=1.2)
+    assert app.Panel.dialogue(panel, frame, cleared, []) == ""
 
 
 def test_f8_native_message_pauses_and_restarts_capture(monkeypatch):
@@ -146,7 +141,9 @@ def test_listening_clears_between_lines_but_hides_on_focus_pause_and_stop(monkey
                 ticket = Ticket(session, 1, 1, 1.0)
                 match = Match("精确匹配", 100, Line("demo", "我们明天再见", line))
                 result = Result(ticket, Reading("我们明天再见", 0.99), match, 20, 1)
-                fake_listener.latest = State(session, 1, "精确匹配", result, observed_at=1.2)
+                fake_listener.latest = State(
+                    session, 1, "精确匹配", result, observed_at=1.2, display=result
+                )
             else:
                 fake_listener.latest = State(session, 2, "未检测到居中对白", observed_at=1.2)
             panel.worker.latest = Snapshot(session, 2, timestamp=1.2, image=image)

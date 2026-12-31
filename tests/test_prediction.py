@@ -9,7 +9,7 @@ from test_database import fixture, line
 from test_dialogue import strip
 from test_overlay import DOUBLE, pixels, rows
 
-from spas import overlay
+from spas import overlay, pipeline
 from spas.database import Library, build
 from spas.detection import VisualChange, locate
 from spas.geometry import Rect, Target
@@ -231,14 +231,81 @@ def test_timeout_clears_prediction_and_falls_back_to_regular_ocr(run):
     assert state.result.source == "ocr" and state.story.confirmed.position.path == "1"
 
 
-def test_old_reading_cannot_replace_prediction_before_turn_is_revalidated(run):
-    run.initial()
+def test_confirmed_old_reading_retracts_prediction_immediately_and_disarms_it(run):
+    original = run.initial().display
     run.frame(1)
     predicted = run.frame(1).result
+    assert predicted.source == "prediction"
     run.ocr(0)
-    assert run.frame(1).result is predicted
-    assert not run.frame(0).result
-    assert run.latency.predictions["corrected"] == 0
+    restored = run.frame(1)
+    assert restored.display.source == "restored"
+    assert restored.display.display_ticket == original.display_ticket
+    assert restored.display.match.line == original.match.line
+    assert restored.story.predicted is None and restored.story.confirmed.position.path == "0"
+    assert run.latency.predictions["same_as_previous"] == 1
+    for _ in range(2):
+        assert run.frame(2).display.match.line.en == EN[0]
+    assert run.latency.predictions["attempted"] == 1
+
+
+def test_display_stays_locked_during_ocr_miss_and_single_frame_dropout(run):
+    current = run.initial().display
+    run.frames += (np.zeros_like(run.frames[0]),)
+    assert run.frame(5).display is current
+    assert run.frame(0).display is current
+    assert run.frame(0).display is current
+    run.ocr(0, confidence=0.30)
+    assert run.frame(0).display is current
+    run.ocr(0)
+    confirmed = run.frame(0)
+    assert confirmed.display.display_ticket == current.display_ticket
+    assert run.latency.turns["caption_held"] >= 1
+
+
+def test_static_fifteen_seconds_with_moving_highlights_and_detector_jitter(run, monkeypatch):
+    old = run.initial().display
+    baseline = locate(run.frames[0])
+    next_outline = locate(run.frames[1])
+    original = run.frames[0]
+    noise = []
+    for phase in range(4):
+        region = original.copy()
+        region[24:28, 800 + 25 * phase : 835 + 25 * phase] = 240
+        region = np.roll(region, phase - 1, axis=1)
+        noise.append(region)
+    run.frames += tuple(noise)
+    offsets = {id(frame): i for i, frame in enumerate(noise)}
+
+    def noisy_locate(frame, scale):
+        actual = locate(frame, scale)
+        if offsets[id(frame)] == 1:
+            # Simulate a layout mistake that picked the wrong bands while the old
+            # body's white strokes remain in the unfiltered ink map.
+            return replace(next_outline, ink=baseline.ink)
+        return actual
+
+    monkeypatch.setattr(pipeline, "locate", noisy_locate)
+    for i in range(150):
+        state = run.frame(5 + (i // 3) % 4)
+        if run.flow.job and not run.flow.job.done():
+            run.ocr(0, confidence=0.3 if i % 3 == 0 else 0.99)
+        assert state.display.display_ticket == old.display_ticket
+        assert state.display.match.line.en == EN[0]
+    assert not run.latency.predictions["attempted"]
+    assert run.latency.turns["old_body_blocked"] >= 1
+
+
+def test_same_speaker_outline_blocks_prediction_when_successor_changes_speaker(tmp_path):
+    run = Run(tmp_path, blocks=[line(1, 1), line(2, 2, speaker=2)])
+    try:
+        old = run.initial().display
+        run.frame(1)
+        assert run.frame(1).display is old
+        assert run.latency.turns["shape_conflict"] == 1
+        run.ocr(1, speaker="阿星")
+        assert run.frame(1).display.match.line.en == EN[1]
+    finally:
+        run.resolver.close()
 
 
 @pytest.mark.parametrize("many", [False, True])

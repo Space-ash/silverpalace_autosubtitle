@@ -12,6 +12,7 @@ class Region:
     lines: tuple
     speaker: tuple | None = None
     rejected_rows: int = 0
+    ink: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -139,7 +140,7 @@ def locate(image, scale=None):
     if name:
         x, y, right, bottom = name
         selected[y:bottom, x:right] = gold[y:bottom, x:right]
-    return Region(selected, tuple(body), name, rejected)
+    return Region(selected, tuple(body), name, rejected, mask)
 
 
 def same(a, b):
@@ -179,6 +180,49 @@ def translated(a, b):
 
 def body_rows(region):
     return tuple(region.mask[y:bottom, x:right] for x, y, right, bottom in region.lines)
+
+
+def retains_body(old, new):
+    """Check old body strokes at their screen positions, ignoring the gold label."""
+    if old is None or new is None or old.mask.shape != new.mask.shape:
+        return False
+    ink = new.ink if new.ink is not None else new.mask
+    for (x, y, right, bottom), glyphs in zip(old.lines, body_rows(old), strict=True):
+        shift = max(2, min(5, round((bottom - y) * 0.13)))
+        left, top = max(0, x - shift), max(0, y - shift)
+        search = ink[top : bottom + shift, left : right + shift]
+        nearby = cv2.dilate(search, np.ones((3, 3), np.uint8))
+        _, _, _, (dx, dy) = cv2.minMaxLoc(cv2.matchTemplate(nearby, glyphs, cv2.TM_CCORR))
+        hh, ww = glyphs.shape
+        overlap = cv2.bitwise_and(glyphs, nearby[dy : dy + hh, dx : dx + ww])
+        count = cv2.countNonZero(glyphs)
+        if not count or cv2.countNonZero(overlap) < 0.86 * count:
+            return False
+        # Compare local groups too. A highlight crossing the middle of a row
+        # cannot compensate for lost letters elsewhere.
+        for start in range(0, ww, max(12, hh)):
+            end = start + max(12, hh)
+            local = cv2.countNonZero(glyphs[:, start:end])
+            if local >= 12 and cv2.countNonZero(overlap[:, start:end]) < 0.58 * local:
+                return False
+    return True
+
+
+def speaker_shape(region):
+    if region and region.speaker:
+        x, y, right, bottom = region.speaker
+        return region.mask[y:bottom, x:right].copy()
+    return None
+
+
+def same_speaker(a, b):
+    return (
+        a is not None
+        and b is not None
+        and 0.86 <= a.shape[1] / b.shape[1] <= 1.16
+        and 0.75 <= a.shape[0] / b.shape[0] <= 1.30
+        and max(novel_ink(a, b), novel_ink(b, a)) <= 0.10
+    )
 
 
 def novel_ink(row, previous):

@@ -4,13 +4,24 @@ import logging
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
+from enum import StrEnum
 from threading import Event, Thread
 from time import perf_counter
 
-from .detection import STABLE_SECONDS, Gate, VisualChange, body_changed, locate, outline_progresses
+from .detection import (
+    STABLE_SECONDS,
+    Gate,
+    Region,
+    VisualChange,
+    body_changed,
+    locate,
+    outline_progresses,
+    retains_body,
+    same_speaker,
+    speaker_shape,
+)
 from .dialogue_tracker import DialogueTracker, StoryStatus, reliable
 from .latency import EarlySource, Timing
-from .matcher import expand
 from .model import Match, normalize
 from .ocr import engine, warmup
 from .reading import Reading, read_region
@@ -19,6 +30,7 @@ from .worker import Session, Snapshot
 
 trace = logging.getLogger("spas.subtitle.pipeline")
 VERIFY_SECONDS = 0.9
+LOCK_SECONDS = 0.23
 
 
 @dataclass(frozen=True)
@@ -66,6 +78,29 @@ class State:
     has_dialogue: bool = False
     stream: int = 0
     story: StoryStatus = field(default_factory=StoryStatus)
+    display: Result | None = None
+
+
+@dataclass(frozen=True)
+class ConfirmedCaption:
+    result: Result
+    outline: Region
+
+
+class Verification(StrEnum):
+    CONFIRMED = "correct"
+    SAME_AS_PREVIOUS = "same_as_previous"
+    CORRECTED = "corrected"
+    UNCERTAIN = "uncertain"
+    TIMEOUT = "timeout"
+
+
+def same_line(a, b):
+    return (
+        normalize(a.zh) == normalize(b.zh)
+        and a.en == b.en
+        and (not a.speaker_id or not b.speaker_id or a.speaker_id == b.speaker_id)
+    )
 
 
 def evaluate(ticket, image, region, resolve, context, retry):
@@ -133,7 +168,7 @@ def discard_reason(result):
     return "unmatched"
 
 
-def minimum_body_width(region, old_text, expected_text):
+def expected_body_width(region, old_text, expected_text):
     def units(text):
         return sum(
             1 if unicodedata.east_asian_width(ch) in "FW" else 0.55 for ch in normalize(text)
@@ -141,9 +176,9 @@ def minimum_body_width(region, old_text, expected_text):
 
     previous, expected = units(old_text), units(expected_text)
     if min(previous, expected) < 6:
-        return 0
+        return None
     width = sum(right - left for left, _, right, _ in region.lines)
-    return 0.72 * (width / previous) * expected
+    return width / previous * expected
 
 
 class Pipeline:
@@ -177,7 +212,11 @@ class Pipeline:
         self.stream = stream
         self.gate = Gate()
         self.visual = VisualChange()
-        self.minimum_width = 0
+        self.confirmed = self.display = None
+        self.old_present = self.caption_erased = self.suppress_prediction = False
+        self.different_since = None
+        self.body_width = None
+        self.speakers = {}
         self.turn_prediction = None
         self.frame = None
         self.region = None
@@ -210,7 +249,8 @@ class Pipeline:
     def update_pending_outline(self, snap, now):
         ticket, _ = self.pending
         if (
-            self.region is not None
+            not self.old_present
+            and self.region is not None
             and snap.timestamp - ticket.timestamp <= self.visual.WINDOW
             and outline_progresses(self.pending_region, self.region)
             and body_changed(self.visual.reference, self.region)
@@ -226,8 +266,36 @@ class Pipeline:
             return replace(self.state.result, ticket=new_ticket, presentation=ticket)
         reason = "text_disappeared" if self.region is None else "outline_changed"
         self.finish_prediction("unverified", now, reason)
-        self.invalidate_position(keep_scene=True)
+        self.restore_or_retire_prediction()
         return None
+
+    def restore_or_retire_prediction(self):
+        self.suppress_prediction = True
+        if self.old_present and self.confirmed and not self.caption_erased:
+            self.display = self.confirmed.result
+        else:
+            self.display = None
+            self.caption_erased = True
+            self.invalidate_position(keep_scene=True)
+
+    def maintain_caption(self, now):
+        if not self.confirmed or self.pending or self.caption_erased:
+            return
+        if self.old_present:
+            self.different_since = None
+        elif self.different_since is None:
+            self.different_since = now
+        # A brief dropout or a speculative contour alone never clears a caption.
+        if (
+            self.different_since is not None
+            and now - self.different_since >= LOCK_SECONDS
+            and (self.region is None or (self.visual.fired and self.gate.observations >= 2))
+        ):
+            self.display = None
+            self.caption_erased = True
+            self.turn_event("caption_cleared")
+        elif self.different_since is not None or self.visual.reference is not self.gate.reference:
+            self.turn_event("caption_held")
 
     def measure_turn_context(self):
         story = self.tracker.status()
@@ -252,6 +320,7 @@ class Pipeline:
             has_dialogue=self.gate.reference is not None,
             stream=self.stream,
             story=self.tracker.status(),
+            display=self.display,
         )
 
     def step(self, snap, now, *, can_submit=True):
@@ -265,6 +334,7 @@ class Pipeline:
             self.frame = self.region = None
             self.gate.observe(None, now)
             self.finish_prediction("unverified", now, "capture")
+            self.confirmed = self.display = None
             self.invalidate_position()
             self.visual.anchor(None)
             self.update(snap.status)
@@ -272,6 +342,13 @@ class Pipeline:
             self.frame = frame
             self.region = locate(snap.image, self.session.target.client.h / 1440)
             self.gate.observe(self.region, snap.timestamp)
+            self.old_present = bool(
+                self.confirmed
+                and (
+                    self.confirmed.outline is self.gate.reference
+                    or retains_body(self.confirmed.outline, self.region)
+                )
+            )
             if (self.region and self.region.rejected_rows) or (
                 self.region is None and (self.pending or self.visual.candidate is not None)
             ):
@@ -283,10 +360,17 @@ class Pipeline:
                     self.measure_turn_context()
             if self.pending and previous != self.gate.generation:
                 continuing_prediction = self.update_pending_outline(snap, now)
-            if self.visual.reference is not self.gate.reference:
+                if continuing_prediction:
+                    self.display = continuing_prediction
+            if self.old_present and self.visual.reference is not self.gate.reference:
+                if body_changed(self.visual.reference, self.region):
+                    self.turn_event("old_body_blocked")
+                if self.visual.candidate is not None:
+                    self.visual.unstable = self.visual.blocked = True
+            elif self.visual.reference is not self.gate.reference:
                 captured_at = snap.captured_at if snap.captured_at is not None else snap.timestamp
                 burst, visual_change = self.visual.observe(
-                    self.region, captured_at, self.minimum_width
+                    self.region, captured_at, 0.68 * (self.body_width or 0)
                 )
                 if self.visual.unstable:
                     self.turn_event("visual_unstable")
@@ -314,6 +398,9 @@ class Pipeline:
                 )
             ):
                 self.confirmed_at = perf_counter()
+            self.maintain_caption(now)
+            if self.state.display is not self.display:
+                self.update(self.state.status, self.state.result)
         if previous != self.gate.generation:
             trace.debug(
                 "generation session=%s generation=%d frame=%d region=%s",
@@ -335,8 +422,8 @@ class Pipeline:
         if self.gate.reference is None:
             self.changed_at = self.detected_at = None
         if self.pending and now >= self.pending[1]:
-            self.finish_prediction("unverified", now, "timeout")
-            self.invalidate_position(keep_scene=True)
+            self.finish_prediction(Verification.TIMEOUT, now, "timeout")
+            self.restore_or_retire_prediction()
             self.gate.retry_without_speculation()
             self.update("预测验证超时 · 等待 OCR")
         if visual_change is not None:
@@ -381,7 +468,7 @@ class Pipeline:
                     self.state.result if self.pending else None,
                 )
                 self.gate.retry(now)
-            elif self.pending and not self.verifies_new_line(result):
+            elif self.pending and self.verifies_new_line(result) == Verification.UNCERTAIN:
                 self.record_discard(timing, discard_reason(result), validating=True)
                 self.gate.retry(now)
                 self.update("预测待验证 · 等待清晰 OCR", self.state.result)
@@ -455,7 +542,10 @@ class Pipeline:
 
     def try_prediction(self, snap, now, changed_at):
         following = self.tracker.eligible()
-        if not following:
+        if not following or not self.confirmed or self.old_present or self.suppress_prediction:
+            return
+        if self.prediction_conflicts(following):
+            self.turn_event("shape_conflict")
             return
         if self.latency:
             self.latency.prediction_eligible()
@@ -480,6 +570,7 @@ class Pipeline:
             self.latency.prediction_started()
         hit = Match("单线预测 · 待 OCR 验证", line=following.line, position=following.position)
         result = Result(ticket, Reading("", 0), hit, 0, 0, timing, source="prediction")
+        self.display = result
         trace.debug("prediction %s position=%s", ticket.trace_id, following.position)
         self.update(hit.reason, result)
 
@@ -491,31 +582,57 @@ class Pipeline:
             self.tracker.predicted_node = None
             trace.debug("prediction_%s %s", outcome, ticket.trace_id)
             if self.latency:
-                self.latency.prediction_finished(ticket, outcome, now, reason)
+                category = "unverified" if outcome == Verification.TIMEOUT else outcome
+                self.latency.prediction_finished(ticket, category, now, reason)
+
+    def prediction_conflicts(self, following):
+        width = sum(right - left for left, _, right, _ in self.region.lines)
+        if self.body_width and (
+            width > 1.50 * self.body_width
+            or (len(self.region.lines) > 1 and self.body_width < 0.33 * self.region.mask.shape[1])
+        ):
+            return True
+        old_id = self.confirmed.result.match.line.speaker_id
+        expected_id = following.line.speaker_id
+        if old_id and expected_id and old_id != expected_id:
+            observed = speaker_shape(self.region)
+            return any(
+                other_id != expected_id and same_speaker(observed, shape)
+                for other_id, shape in self.speakers.items()
+            )
+        return False
 
     def verifies_new_line(self, result):
         if not reliable(result.match, result.reading):
-            return False
-        previous = self.tracker.confirmed_node.line
-        old_zh = normalize(expand(previous.zh, self.tracker.player, self.tracker.gender))
-        return normalize(result.match.line.zh) != old_zh
+            return Verification.UNCERTAIN
+        if same_line(self.confirmed.result.match.line, result.match.line):
+            return Verification.SAME_AS_PREVIOUS
+        if same_line(self.tracker.predicted_node.line, result.match.line):
+            return Verification.CONFIRMED
+        return Verification.CORRECTED
 
     def accept(self, result, snap, now):
         hit = result.match
         if result.reading.noise_removed:
             self.turn_event("detection_noise")
         if hit and hit.line:
+            previous = self.confirmed
+            same_caption = bool(previous and same_line(previous.result.match.line, hit.line))
             if self.pending:
                 ticket, _ = self.pending
-                expected = self.tracker.predicted_node.line
-                correct = (
-                    normalize(expected.zh) == normalize(hit.line.zh) and expected.en == hit.line.en
-                )
-                self.finish_prediction("correct" if correct else "corrected", now)
+                outcome = self.verifies_new_line(result)
+                self.finish_prediction(outcome, now)
+                source = {
+                    Verification.CONFIRMED: "verified",
+                    Verification.CORRECTED: "correction",
+                    Verification.SAME_AS_PREVIOUS: "restored",
+                }[outcome]
+                if outcome == Verification.SAME_AS_PREVIOUS:
+                    self.suppress_prediction = True
                 result = replace(
                     result,
-                    source="verified" if correct else "correction",
-                    presentation=ticket if correct else None,
+                    source=source,
+                    presentation=ticket if outcome == Verification.CONFIRMED else None,
                     prediction_ticket=ticket,
                     timing=replace(result.timing, changed_at=ticket.timing.changed_at)
                     if result.timing
@@ -531,15 +648,34 @@ class Pipeline:
                 self.tracker.confirm(hit.position, result.scene or {}, hit.scene_key)
             else:
                 self.invalidate_position(keep_scene=True)
-            if self.tracker.confirmed_node:
+            if self.tracker.confirmed_node and (not same_caption or self.caption_erased):
                 self.turn_event("position_confirmed")
             self.turn_events.clear()
-            self.visual.anchor(self.gate.reference)
+            anchor = self.gate.reference
+            if result.reading.noise_removed:
+                body = next(
+                    row.box for row in result.reading.rows if row.text == result.reading.text
+                )
+                anchor = replace(anchor, lines=(body,))
+            self.visual.anchor(anchor)
+            if same_caption and not self.caption_erased:
+                result = replace(result, presentation=previous.result.display_ticket)
+            else:
+                if not same_caption:
+                    self.suppress_prediction = False
+                if previous:
+                    self.turn_event("dialogue_changed")
+            self.confirmed = ConfirmedCaption(result, anchor)
+            self.display = result
+            self.old_present = True
+            self.caption_erased = False
+            self.different_since = None
+            shape = speaker_shape(anchor)
+            if trusted and hit.line.speaker_id and shape is not None:
+                self.speakers[hit.line.speaker_id] = shape
             following = self.tracker.eligible()
-            self.minimum_width = (
-                minimum_body_width(self.gate.reference, hit.line.zh, following.line.zh)
-                if following
-                else 0
+            self.body_width = (
+                expected_body_width(anchor, hit.line.zh, following.line.zh) if following else None
             )
             self.changed_at = self.detected_at = None
             trace.debug(
@@ -549,7 +685,10 @@ class Pipeline:
                 hit.line.id,
             )
         else:
-            if not (
+            if hit and hit.choice_visible:
+                self.confirmed = self.display = None
+                self.visual.anchor(None)
+            if not self.old_present and not (
                 self.tracker.context
                 and (self.tracker.context.options or self.tracker.context.branches)
             ):
@@ -619,6 +758,7 @@ class Listener(Thread):
                         published.stream,
                         published.generation,
                         published.result,
+                        published.display,
                     )
                     if last_notice != notice:
                         last_notice = notice

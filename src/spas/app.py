@@ -81,7 +81,7 @@ class Panel(QWidget):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("SilverPalace AutoSubtitle · 0.1.0 · Phase 1E.4")
+        self.setWindowTitle("SilverPalace AutoSubtitle · 0.1.0 · Phase 1E.5")
         self.setMinimumWidth(610)
         self.resize(720, 730)
         self.setStyleSheet(STYLE)
@@ -331,26 +331,29 @@ class Panel(QWidget):
             info.append("剧情位置待确认")
             if story.scene:
                 info.append(f"缓存任务 {story.scene[0]} · 场景 {story.scene[1]}")
-        result = state.result
-        if (
-            not result
-            or result.ticket.session != state.session
-            or result.ticket.generation != state.generation
-            or result.ticket.stream != state.stream
+        display = state.display
+        if display and (
+            display.ticket.session != state.session or display.ticket.stream != state.stream
         ):
             return ""
-        reading, hit = result.reading, result.match
-        line = hit.line if hit else None
-        english = line.en if line else ""
-        if self.rendered_ticket != result.display_ticket and state.observed_at < snap.timestamp:
-            trace.debug("ui_defer %s latest_frame=%d", result.ticket.trace_id, snap.sequence)
-            return ""
-        if self.last_ticket != result.ticket:
-            self.last_ticket = result.ticket
+        english = display.match.line.en if display else ""
+        if (
+            display
+            and self.rendered_ticket != display.display_ticket
+            and state.observed_at < snap.timestamp
+        ):
+            trace.debug("ui_defer %s latest_frame=%d", display.ticket.trace_id, snap.sequence)
+            return None
+        result = state.result or display
+        if result and self.last_ticket != (result.ticket, result.source):
+            reading, hit = result.reading, result.match
+            line = hit.line if hit else None
+            self.last_ticket = (result.ticket, result.source)
             source = {
                 "prediction": "预测待验证",
                 "verified": "预测已确认",
                 "correction": "OCR 纠正",
+                "restored": "OCR 确认仍为原句",
             }
             info_source = source.get(result.source, "OCR")
             self.debug.setPlainText(
@@ -485,20 +488,21 @@ class Panel(QWidget):
                 if self.hidden_text:
                     self.hide_subtitle("manual_hide")
                     info.append("已隐藏 · F10 显示")
-                else:
-                    ticket = state.result.display_ticket if text else None
+                elif text is not None:
+                    display = state.display if text else None
+                    ticket = display.display_ticket if display else None
                     context = f"session={self.generation} generation={state.generation} frame={snap.sequence}"
                     ok = self.overlay.display(target, text, ticket=ticket, context=context)
                     self.rendered_ticket = ticket if ok else None
                     if self.visible_prediction and (
                         not ok
                         or ticket != self.visible_prediction[0]
-                        or state.result.source != "prediction"
+                        or display.source != "prediction"
                     ):
                         self.retire_prediction(self.overlay.presented_at or perf_counter())
                     if ok and ticket:
-                        self.record_display(state.result, received_at)
-                        if state.result.source == "prediction" and not self.visible_prediction:
+                        self.record_display(display, received_at)
+                        if display.source == "prediction" and not self.visible_prediction:
                             self.visible_prediction = (ticket, self.overlay.presented_at)
                     if not ok:
                         info.append("字幕样式异常")
