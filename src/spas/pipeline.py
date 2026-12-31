@@ -20,7 +20,7 @@ from .detection import (
     same_speaker,
     speaker_shape,
 )
-from .dialogue_tracker import DialogueTracker, StoryStatus, reliable
+from .dialogue_tracker import Context, DialogueTracker, StoryStatus, reliable
 from .latency import EarlySource, Timing
 from .model import Match, normalize
 from .ocr import engine, warmup
@@ -189,9 +189,8 @@ class Pipeline:
         self.wake = wake
         self.predict = predict
         self.burst = burst
-        self.tracker = DialogueTracker(
-            getattr(resolve, "player", ""), getattr(resolve, "gender", "")
-        )
+        self.configured_player = getattr(resolve, "player", "")
+        self.tracker = DialogueTracker(self.configured_player, getattr(resolve, "gender", ""))
         self.pending = None
         self.pending_region = None
         self.job = None
@@ -528,13 +527,16 @@ class Pipeline:
             "识别中 · 等待后续画面确认" if early_source else "识别中",
             self.state.result if self.pending else None,
         )
+        context = self.tracker.context
+        if not self.configured_player and self.tracker.player:
+            context = replace(context or Context(None, trusted=False), player=self.tracker.player)
         self.job = self.pool.submit(
             evaluate,
             self.ticket,
             snap.image,
             self.region,
             self.resolve,
-            self.tracker.context,
+            context,
             enhanced,
         )
         if self.wake is not None:
@@ -644,6 +646,8 @@ class Pipeline:
                     result = replace(result, prediction_ticket=ticket)
             self.turn_prediction = None
             trusted = reliable(hit, result.reading)
+            if trusted and hit.inferred_player and not self.tracker.player:
+                self.tracker.player = hit.inferred_player
             if trusted and (hit.position or hit.scene_key):
                 self.tracker.confirm(hit.position, result.scene or {}, hit.scene_key)
             else:

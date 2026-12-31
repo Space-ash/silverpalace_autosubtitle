@@ -79,6 +79,36 @@ def speaker_aliases(line, player, gender):
     return aliases
 
 
+def slot_bounds(key, parts):
+    start, end = parts
+    stop = len(key) - len(end)
+    if stop > len(start) and key.startswith(start) and key.endswith(end):
+        return len(start), stop
+    return None
+
+
+def recover_name(text, key, bounds):
+    # Recover original casing and spaces rather than displaying the search key.
+    text = unicodedata.normalize("NFKC", text)
+    chunks = [normalize(ch) for ch in text]
+    if "".join(chunks) != key:
+        return None
+    indices = [i for i, chunk in enumerate(chunks) for _ in chunk]
+    start, end = bounds
+    name = text[indices[start] : indices[end - 1] + 1]
+    if not (
+        2 <= len(name) <= 24
+        and name[0].isalpha()
+        and all(ch.isalnum() or ch in " ·・-’'" for ch in name)
+        and sum(ch in " ·・-’'" for ch in name) <= 3
+    ):
+        return None
+    letters = [ch for ch in name if ch.isalnum()]
+    if len(letters) > 8 and all(unicodedata.east_asian_width(ch) in "FW" for ch in letters):
+        return None
+    return name
+
+
 class Matcher:
     def __init__(self, catalog, player="", gender=""):
         self.catalog = catalog
@@ -87,29 +117,63 @@ class Matcher:
         self.templates = {}
         self.fixed_templates = []
         for item in catalog.templates():
+            parts = self.fixed_parts(item)
+            if parts:
+                self.fixed_templates.append((parts, item))
             zh = expand(item.zh, player, gender)
             if "{" not in zh and "<" not in zh:
                 row = replace(item, zh=zh)
                 self.templates.setdefault(normalize(zh), []).append(row)
-                parts = self.fixed_parts(item)
-                if parts:
-                    self.fixed_templates.append((parts, row))
 
     def fixed_parts(self, row):
         source = expand(row.zh, "", self.gender)
         for marker in PLAYER_MARKERS:
-            if self.player and source.count(marker) == 1:
+            if source.count(marker) == 1:
                 start, end = map(normalize, source.split(marker))
                 if len(start) + len(end) >= 5 and not any(c in start + end for c in "{<"):
                     return start, end
         return None
 
     def verifies_template(self, key, parts):
-        start, end = parts
-        if len(key) <= len(start) + len(end) or not key.startswith(start) or not key.endswith(end):
-            return False
-        middle = key[len(start) : len(key) - len(end)]
-        return len(middle) <= 48 and speaker_key(middle) == speaker_key(self.player)
+        bounds = slot_bounds(key, parts)
+        return bool(
+            bounds
+            and self.player
+            and bounds[1] - bounds[0] <= 48
+            and speaker_key(key[slice(*bounds)]) == speaker_key(self.player)
+        )
+
+    def infer_player(self, text, key, confidence, speaker, story):
+        scope = story.scene if story and story.trusted else None
+        if confidence < (0.975 if scope else 0.985):
+            return None
+        hits = []
+        for parts, row in self.fixed_templates:
+            if not row.position or (scope and row.position.scene_key != scope):
+                continue
+            if sum(map(len, parts)) < (7 if scope else 9):
+                continue
+            bounds = slot_bounds(key, parts)
+            if bounds and (name := recover_name(text, key, bounds)):
+                hits.append((row, name))
+        if len(hits) != 1:
+            return None
+        row, name = hits[0]
+        if speaker and speaker not in speaker_aliases(row, name, self.gender):
+            return None
+        zh, en = (expand(value, name, self.gender) for value in (row.zh, row.en))
+        if not en or any(marker in zh or marker in en for marker in ("{", "<Gender")):
+            return None
+        return Match(
+            "固定正文精确匹配 · 会话姓名",
+            100,
+            replace(row, zh=zh, en=en),
+            row.scene,
+            position=row.position,
+            needs_speaker=True,
+            scene_key=row.position.scene_key,
+            inferred_player=name,
+        )
 
     def resolve(self, text, confidence, speaker="", scene=None, *, story=None):
         key = normalize(text)
@@ -142,9 +206,14 @@ class Matcher:
         )
         rows = branches or (self.catalog.find(key) + self.templates.get(key, []))
         if not rows and confidence >= 0.94:
-            rows = [
-                row for parts, row in self.fixed_templates if self.verifies_template(key, parts)
-            ]
+            if self.player:
+                rows = [
+                    replace(row, zh=expand(row.zh, self.player, self.gender))
+                    for parts, row in self.fixed_templates
+                    if self.verifies_template(key, parts)
+                ]
+            elif inferred := self.infer_player(text, key, confidence, name, story):
+                return inferred
         reason = "精确匹配"
         score = 100.0
         if not rows:

@@ -490,3 +490,23 @@ def test_blank_retires_prediction_once_and_cannot_restore_it(run):
     run.ocr(1)
     assert not run.frame(1).result and run.flow.discarded == 1
     assert not run.frame(1).result
+
+
+def test_inferred_name_is_applied_only_after_a_fresh_result_is_accepted(run):
+    run.frame(0)
+    run.frame(0)
+    ticket = run.flow.ticket
+    reading = Reading(TEXT[0], 0.99)
+    hit = run.resolver(reading)
+    scene = run.resolver.load_scene(hit.position)
+    result = Result(
+        ticket, reading, replace(hit, inferred_player="Nova"), 40, 1, ticket.timing, scene=scene
+    )
+    assert not run.flow.tracker.player
+    run.pool.future.set_result(result)
+    run.frame(0)
+    assert run.flow.tracker.player == "Nova" and run.resolver.player == ""
+    run.frame(1)
+    run.frame(1)
+    assert run.pool.context.player == "Nova"
+    assert Resolver(run.path).player == ""

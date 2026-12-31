@@ -20,12 +20,18 @@ class Resolver:
         self.scene = {}
 
     def __call__(self, reading, scene=None):
-        if self.matcher is None:
+        player = self.player or (scene.player if isinstance(scene, Context) else "")
+        if self.library is None:
             if not self.path.is_file():
                 return Match("未导入台词库")
             try:
                 self.library = Library(self.path)
-                self.matcher = Matcher(self.library, self.player, self.gender)
+            except sqlite3.Error:
+                self.close()
+                return Match("台词库无法读取，请重新导入")
+        if self.matcher is None or self.matcher.player != player:
+            try:
+                self.matcher = Matcher(self.library, player, self.gender)
             except sqlite3.Error:
                 self.close()
                 return Match("台词库无法读取，请重新导入")

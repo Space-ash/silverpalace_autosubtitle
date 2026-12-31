@@ -11,10 +11,11 @@ POSITION_CONFIDENCE = 0.90
 
 @dataclass(frozen=True)
 class Context:
-    scene: tuple[str, str]
+    scene: tuple[str, str] | None
     branches: tuple[Line, ...] = ()
     options: tuple[str, ...] = ()
     trusted: bool = True
+    player: str = ""
 
 
 @dataclass(frozen=True)

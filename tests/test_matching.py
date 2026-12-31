@@ -94,6 +94,49 @@ def test_fixed_body_template_only_accepts_configured_name_and_fixed_text():
     assert Matcher(book).resolve("Alex Roe：请把那封信放在桌子上", 0.99).line is None
 
 
+@pytest.mark.parametrize("player", ["小鱼", "Alex Roe"])
+def test_infers_unconfigured_name_from_unique_complete_body(player):
+    row = Line(
+        "1",
+        "{PlayerName}，一路沿着河岸走到钟楼吧。",
+        "Detective, follow me, {PlayerName}.",
+        "阿星",
+        position=Position("1", "2", "0"),
+        speaker_id="3",
+    )
+    text = row.zh.replace("{PlayerName}", player)
+    matcher = Matcher(Catalog(row))
+    hit = matcher.resolve(text, 0.9945, "阿星：")
+    assert hit.inferred_player == player and hit.position == row.position and hit.score == 100
+    assert hit.line.en == "Detective, follow me, " + player + "."
+    assert not matcher.resolve(text, 0.96).inferred_player
+    assert not matcher.resolve(text, 0.999, "阿昙").line
+    assert not matcher.resolve(text.replace("钟楼", "塔楼"), 0.999).inferred_player
+    assert not Matcher(Catalog(row), "不同姓名").resolve(text, 0.999).inferred_player
+
+
+def test_inference_rejects_repeated_templates_until_context_is_unique():
+    a = Line(
+        "1",
+        "沿着河岸过桥吧，{PlayerName}。",
+        "Follow me, {PlayerName}.",
+        "阿星",
+        position=Position("1", "2", "0"),
+    )
+    b = Line("2", a.zh, "Cross the bridge, {PlayerName}.", "阿星", position=Position("2", "2", "0"))
+    text = "沿着河岸过桥吧，小鱼。"
+    matcher = Matcher(Catalog(a, b))
+    assert not matcher.resolve(text, 0.999).inferred_player
+    assert not matcher.resolve(
+        text, 0.999, story=Context(("1", "2"), trusted=False)
+    ).inferred_player
+    assert matcher.resolve(text, 0.99, story=Context(("1", "2"))).position == a.position
+    c = Line("3", a.zh, a.en, "阿星", position=Position("1", "2", "1"))
+    assert (
+        not Matcher(Catalog(a, c)).resolve(text, 0.999, story=Context(("1", "2"))).inferred_player
+    )
+
+
 def test_local_player_settings_round_trip(tmp_path):
     qt = QApplication.instance() or QApplication([])
     path = str(tmp_path / "profile.ini")

@@ -284,6 +284,7 @@ class Panel(QWidget):
             self.last_stats = ""
             self.stats.setText("等待测试结果")
             if live:
+                self.calibration.save_player()
                 self.latency = Latency()
                 self.last_measured_ticket = None
                 self.debug.setPlainText("等待中文对白…")
