@@ -10,12 +10,13 @@ import pytest
 import win32con as wc
 from PySide6.QtWidgets import QApplication
 
-from spas import app, overlay
+from spas import overlay
 from spas.geometry import Rect, Target
 from spas.latency import Latency, Timing
 from spas.model import Line, Match
 from spas.pipeline import Result, Ticket
 from spas.reading import Reading
+from spas.service import Service
 from spas.worker import Session
 
 DOUBLE = (
@@ -33,6 +34,36 @@ def layer(monkeypatch):
     rect = Rect(0, 0, 2560, 1440)
     target = Target(1, 2, rect, rect, rect, "test", 96)
     events = []
+    if qt.platformName() == "offscreen":
+        visible = False
+
+        def show_frame(hwnd, after, x, y, w, h, flags):
+            nonlocal visible
+            if flags & wc.SWP_SHOWWINDOW:
+                events.append(("show", visible))
+                visible = True
+
+        def hide_frame(*_):
+            nonlocal visible
+            visible = False
+
+        monkeypatch.setattr(overlay.gui, "CreateWindowEx", lambda *_: 1)
+        monkeypatch.setattr(overlay.gui, "SetWindowPos", show_frame)
+        monkeypatch.setattr(overlay.gui, "ShowWindow", hide_frame)
+        monkeypatch.setattr(overlay.gui, "DestroyWindow", hide_frame)
+        monkeypatch.setattr(overlay.gui, "GetWindowLong", lambda *_: overlay.STYLES)
+        monkeypatch.setattr(window, "isVisible", lambda: visible)
+        monkeypatch.setattr(
+            overlay,
+            "submit_frame",
+            lambda _, box, frame: events.append(("submit", visible, bytes(frame.constBits()))),
+        )
+        try:
+            yield window, target, events
+        finally:
+            window.close()
+        return
+
     create_dib = overlay.create_dib
     submit = overlay.gui.UpdateLayeredWindow
     show = overlay.gui.SetWindowPos
@@ -64,7 +95,7 @@ def layer(monkeypatch):
 
 
 def pixels(target, text):
-    image = overlay.render_frame(target.client.english, target.dpi, text)
+    image = overlay.render_frame(target.client.english, text, content_height=target.client.h)
     return bytes(image.constBits())
 
 
@@ -88,6 +119,17 @@ def test_two_lines_clear_to_transparent_then_one_line(layer):
     assert not any(clear[2])
     assert rows(target, latest[2]) == 1
     assert latest[2] == pixels(target, SHORT)
+
+
+def test_changing_subtitle_font_redraws_identical_caption_once(layer):
+    window, target, events = layer
+    assert window.display(target, SHORT)
+    original = events[0][2]
+    style = replace(target.subtitle_style, font="Cousine")
+    changed = replace(target, subtitle_style=style)
+    assert window.display(changed, SHORT) and not window.reused
+    assert events[-1][2] != original
+    assert window.display(changed, SHORT) and window.reused
 
 
 def test_one_line_replaced_with_complete_two_line_frame(layer):
@@ -159,12 +201,12 @@ def test_mock_layer_reuses_pixels_across_tickets_and_redraws_after_hide_or_resiz
     result = Result(
         first, Reading("测试", 1), Match("测试", 100, Line("1", "测试", SHORT)), 0, 0, timing
     )
-    app.Panel.record_display(panel, result, start, start)
+    Service.record_display(panel, result, start, start)
     assert len(panel.latency.samples["shown"]) == 1
     assert window.display(target, SHORT, ticket=second)
     assert window.ticket is second and window.frame is original
     assert window.reused and window.presentation is None and len(submits) == 1
-    app.Panel.record_display(panel, replace(result, ticket=second), perf_counter(), perf_counter())
+    Service.record_display(panel, replace(result, ticket=second), perf_counter(), perf_counter())
     assert len(panel.latency.samples["shown"]) == 1
 
     window.hide("manual_hide")
@@ -179,4 +221,10 @@ def test_mock_layer_reuses_pixels_across_tickets_and_redraws_after_hide_or_resiz
     assert submits[-1] == (smaller.client.english, pixels(smaller, SHORT))
     assert window.display(replace(smaller, dpi=144), SHORT, ticket=second)
     assert window.presentation is not None and len(submits) == 4
+    moved_box = replace(smaller.client.english, y=785)
+    assert window.display(replace(smaller, dpi=144, english_roi=moved_box), SHORT, ticket=second)
+    assert submits[-1][0] == moved_box and len(submits) == 5
+    overlapping = replace(smaller.client.english, y=850)
+    assert window.display(replace(smaller, english_roi=overlapping), SHORT, ticket=second)
+    assert submits[-1][0] == smaller.client.safe_english(overlapping, smaller.chinese, adjust=True)
     qt.processEvents()

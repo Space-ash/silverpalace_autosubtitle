@@ -36,8 +36,14 @@ class Reading:
             return None
         suspect, body = sorted(self.rows, key=lambda row: row.confidence)
         key = normalize(suspect.text)
+        plausible_tail = (
+            suspect.box[1] > body.box[1]
+            and abs(suspect.box[0] - body.box[0]) <= 1.55 * body.height
+            and suspect.height >= 0.68 * body.height
+        )
         if (
-            suspect.confidence < 0.55
+            not plausible_tail
+            and suspect.confidence < 0.55
             and body.confidence >= 0.90
             and len(key) <= 2
             and suspect.width <= max(1.8 * body.height, body.width * 0.12)

@@ -3,6 +3,7 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
+from benchmark_phase2b import game_frame
 from PIL import Image, ImageDraw, ImageFont
 
 from spas import pipeline
@@ -109,6 +110,62 @@ def test_wrapped_left_aligned_second_line():
     pen.text((310, 75), "明天再见。", font=font, fill="white")
     region = locate(np.array(image)[:, :, ::-1].copy())
     assert len(region.lines) == 2 and region.lines[1][0] < 330
+
+
+@pytest.mark.parametrize("dimensions,tail", [((1920, 1080), "灯"), ((1920, 1200), "守夜人。")])
+def test_mixed_long_name_and_short_tail_ocr(dimensions, tail):
+    client = Rect(0, 0, *dimensions)
+    box = client.chinese
+    text = "沿着河岸走过石桥，往东就能看见一座亮着灯的"
+    frame = game_frame(client, text, tail, bright=True)
+    image = frame[box.y : box.y + box.h, box.x : box.x + box.w]
+    region = locate(image, client.h / 1440)
+    assert region.speaker and len(region.lines) == 2 and not region.incomplete
+    assert region.lines[0][0] > region.speaker[2]
+    reading = read_region(image, region, with_name=False)
+    assert reading.text == text + tail and reading.without_noise() is None
+
+
+def test_low_confidence_aligned_han_tail_is_not_discarded_as_background():
+    body = Row((174, 24, 574, 50), "沿着河岸走过石桥", 0.99)
+    tail = Row((173, 64, 204, 83), "灯", 0.40)
+    reading = Reading(body.text + tail.text, 0.4, rows=(body, tail))
+    assert reading.without_noise() is None
+
+
+def test_late_tail_discards_pending_prefix_and_then_returns_to_single_line():
+    screen = Rect(0, 0, 1920, 1200)
+    session = Session(Target(1, 2, screen, screen, screen, "fixture", 96), 2, 1)
+    box = screen.chinese
+    pool = Delayed()
+    flow = Pipeline(pool)
+
+    def crop(text, tail="", stage="complete"):
+        frame = game_frame(screen, text, tail, stage=stage)
+        return frame[box.y : box.y + box.h, box.x : box.x + box.w]
+
+    def step(index, image):
+        now = 1 + index * 0.1
+        return flow.step(Snapshot(session, index, timestamp=now, image=image), now)
+
+    def complete(text, id_):
+        hit = Match("exact", 100, Line(id_, text, id_))
+        pool.job.set_result(Result(flow.ticket, Reading(text, 0.99), hit, 1, 1))
+
+    first = "沿着河岸走过石桥，往东就能看见一座亮着灯的"
+    last = "渡船已经到了。"
+    prefix, wrapped, single = crop(first, "小屋。", "prefix"), crop(first, "小屋。"), crop(last)
+    assert step(1, prefix).display is None
+    assert step(2, prefix).display is None
+    complete(first, "prefix")
+    assert step(3, wrapped).display is None and flow.discarded == 1
+    assert step(4, wrapped).display is None
+    complete(first + "小屋。", "wrapped")
+    assert step(5, wrapped).display.match.line.id == "wrapped"
+    step(6, single)
+    step(7, single)
+    complete(last, "single")
+    assert step(8, single).display.match.line.id == "single"
 
 
 def test_repeated_dialogue_requires_fresh_stable_frames_after_blank():

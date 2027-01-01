@@ -13,6 +13,8 @@ class Region:
     speaker: tuple | None = None
     rejected_rows: int = 0
     ink: np.ndarray | None = None
+    incomplete: bool = False
+    clipped: bool = False
 
 
 @dataclass(frozen=True)
@@ -51,6 +53,80 @@ def _bands(mask, scale):
         yield (x, y, x + ww, y + hh)
 
 
+def split_prefix(mask, gold, box):
+    """Find a gold-to-white transition even when the label contains white strokes."""
+    x, y, right, bottom = box
+    height = bottom - y
+    yellow = gold[y:bottom, x:right]
+    columns = np.count_nonzero(yellow, axis=0)
+    span = max(3, round(height * 0.55))
+    if len(columns) < 2 * span or columns.sum() < height * 1.4:
+        return x, None
+    white = mask[y:bottom, x:right]
+    pale = np.count_nonzero(white, axis=0)
+    support = np.convolve(columns, np.ones(span), mode="same")
+    coherent = np.flatnonzero((columns >= 2) & (support >= height * 0.5))
+    if not coherent.size or coherent[-1] + span >= len(columns):
+        return x, None
+    end = int(coherent[-1]) + 1
+    # Require a sustained white glyph after the gold, with room for an
+    # antialiased separator or sparse scenery between the runs.
+    body = np.convolve(pale, np.ones(span), mode="valid")
+    starts = np.flatnonzero(
+        (body[end:] >= height * span * 0.13)
+        & (np.convolve(columns, np.ones(span), mode="valid")[end:] <= height * 0.4)
+    )
+    if not starts.size or starts[0] > 2 * height:
+        return x, None
+    start = end + int(starts[0])
+    onset = np.flatnonzero(pale[start:] >= max(2, height * 0.12))
+    if not onset.size:
+        return x, None
+    body_x = start + int(onset[0])
+    # Include faint leading strokes near the first dense columns.
+    edge = max(end, body_x - round(height * 0.18))
+    body_x = edge + int(np.flatnonzero(pale[edge : body_x + 1])[0])
+    nx, ny, nw, nh = cv2.boundingRect(yellow[:, :end])
+    if nh < height * 0.42:
+        return x, None
+    return x + body_x, (x + nx, y + ny, x + nx + nw, y + ny + nh)
+
+
+def supported_start(mask, box):
+    x, y, right, bottom = box
+    columns = np.count_nonzero(mask[y:bottom, x:right], axis=0)
+    support = np.flatnonzero(columns >= max(2, (bottom - y) * 0.16))
+    return x + int(support[0]) if support.size else x
+
+
+def weak_continuation(mask, primary, body_x, scale):
+    """Catch a fading or clipped tail before it reaches the normal band threshold."""
+    left, top, right, bottom = primary.box
+    height = primary.height
+    if primary.width < 7 * height:
+        return False
+    # Probe the expected body/label start on both adjacent baselines.
+    inset = max(1, round(3 * scale))
+    reach = round(2.1 * height)
+    gap = max(inset, round(0.46 * height))
+    for y, end in ((max(0, top - reach), top - gap), (bottom + gap, bottom + reach)):
+        if end <= y:
+            continue
+        for anchor in {left, body_x}:
+            local = mask[y:end, max(0, anchor - height) : min(right, anchor + 3 * height)]
+            if not local.size:
+                continue
+            _, _, width, tall = cv2.boundingRect(local)
+            ink = cv2.countNonZero(local)
+            if (
+                0.36 * height <= tall <= 1.5 * height
+                and width >= 0.26 * height
+                and max(8, 0.075 * height**2) <= ink <= 0.50 * width * tall
+            ):
+                return True
+    return False
+
+
 def dialogue_rows(mask, gold, boxes, scale):
     width = mask.shape[1]
     centered = max(50 * scale, width * 0.054)
@@ -68,35 +144,42 @@ def dialogue_rows(mask, gold, boxes, scale):
 
     candidates = [band for band in bodies if is_centered(band.box)]
     if not candidates:
-        return [], None, 0
+        return [], None, 0, False
     # Prefer a band with substantial body ink and a glyph height typical of the ROI.
     primary = max(candidates, key=lambda band: min(band.height, 30 * scale) * band.ink**0.5)
     left, top, right, bottom = primary.box
-    body_x = left + cv2.boundingRect(mask[top:bottom, left:right])[0]
+    body_x, prefix = split_prefix(mask, gold, primary.box)
+    if not prefix:
+        body_x = supported_start(mask, primary.box)
     companions = []
+    uncertain = False
     for band in bodies:
+        if band is primary:
+            continue
         x, y, edge, lower = band.box
         gap = max(y - bottom, top - lower)
+        supported = supported_start(mask, band.box)
         aligned = (
-            y > top
-            and primary.width > width * 0.38
+            primary.width >= band.width
             and edge <= right + 40 * scale
-            and min(abs(x - left), abs(x - body_x)) <= 48 * scale
+            and min(abs(supported - left), abs(supported - body_x))
+            <= max(primary.height, 24 * scale)
         )
-        if (
-            band is not primary
-            and -2 * scale <= gap <= 28 * scale
-            and 0.68 * primary.height <= band.height <= 1.45 * primary.height
+        nearby = -2 * scale <= gap <= 28 * scale and (is_centered(band.box) or aligned)
+        if nearby and (
+            0.68 * primary.height <= band.height <= 1.45 * primary.height
             and band.width >= 0.45 * band.height
             and 0.32 * primary.density <= band.density <= 3.1 * primary.density
-            and (is_centered(band.box) or aligned)
         ):
             companions.append(band.box)
+        elif nearby and band.height >= 0.45 * primary.height and aligned:
+            uncertain = True
     lines = sorted(
         [primary.box, *companions] if len(companions) == 1 else [primary.box],
         key=lambda box: box[1],
     )
     first = lines[0]
+    start, prefix = (body_x, prefix) if first == primary.box else split_prefix(mask, gold, first)
     labels = [
         box
         for box in names
@@ -104,7 +187,13 @@ def dialogue_rows(mask, gold, boxes, scale):
         and (is_centered(box) or abs(box[0] - first[0]) <= 48 * scale)
     ]
     rejected = len({band.box for band in candidates} - set(lines))
-    return lines, labels[0] if len(labels) == 1 else None, rejected
+    name = prefix or (labels[0] if len(labels) == 1 else None)
+    if prefix:
+        lines[0] = (start, *first[1:])
+    incomplete = len(lines) == 1 and (
+        uncertain or len(companions) > 1 or weak_continuation(mask, primary, body_x, scale)
+    )
+    return lines, name, rejected, incomplete
 
 
 def white_ink(b, g, r, scale):
@@ -118,7 +207,60 @@ def white_ink(b, g, r, scale):
     )
 
 
-def locate(image, scale=None):
+def projected_band(ink, scale):
+    """Fast candidate for one connected row with clear space on both sides."""
+    rows = np.flatnonzero(np.count_nonzero(ink, axis=1))
+    if rows.size == 0:
+        return None
+    top, bottom = int(rows[0]), int(rows[-1]) + 1
+    height = bottom - top
+    edge = max(2, round(6 * scale))
+    if (
+        min(top, ink.shape[0] - bottom) < edge
+        or not 15 * scale <= height <= 42 * scale
+        or np.diff(rows).max(initial=0) > max(1, round(3 * scale))
+    ):
+        return None
+    columns = np.flatnonzero(np.count_nonzero(ink[top:bottom], axis=0))
+    x, right = int(columns[0]), int(columns[-1]) + 1
+    if (
+        min(x, ink.shape[1] - right) < edge
+        or right - x < 2 * height
+        or np.diff(columns).max(initial=0) > round(20 * scale)
+    ):
+        return None
+    return x, top, right, bottom
+
+
+def crop_rows(mask, gold, boxes, scale):
+    lines, name, rejected, incomplete = dialogue_rows(mask, gold, boxes, scale)
+    if not lines:
+        return None
+    selected = np.zeros_like(mask)
+    body = []
+    for x, y, right, bottom in lines:
+        white = mask[y:bottom, x:right]
+        wx, wy, ww, wh = cv2.boundingRect(white)
+        body.append((x + wx, y + wy, x + wx + ww, y + wy + wh))
+        selected[y:bottom, x:right] = white
+    if name:
+        x, y, right, bottom = name
+        selected[y:bottom, x:right] = gold[y:bottom, x:right]
+    clipped = any(
+        x <= 1 or r >= mask.shape[1] - 1 or y == 0 or b == mask.shape[0] for x, y, r, b in body
+    )
+    return Region(
+        selected,
+        tuple(body),
+        name,
+        rejected,
+        mask,
+        incomplete or (len(body) == 1 and clipped),
+        clipped,
+    )
+
+
+def locate(image, scale=None, *, fast_single=False, prior=None):
     scale = scale if scale is not None else image.shape[0] / 144
     b, g, r = cv2.split(image)
     mask = white_ink(b, g, r, scale)
@@ -127,28 +269,29 @@ def locate(image, scale=None):
     )
     # Gold names precede the body on the same baseline in game. Centre the
     # whole line first, then split the prefix at the colour boundary.
-    lines, name, rejected = dialogue_rows(mask, gold, _bands(mask | gold, scale), scale)
-    if not lines:
-        return None
-    selected = np.zeros_like(mask)
-    body = []
-    for x, y, right, bottom in lines:
-        white = mask[y:bottom, x:right]
-        yellow = gold[y:bottom, x:right]
-        wx, wy, ww, wh = cv2.boundingRect(white)
-        if not body and wx > 15 * scale and cv2.countNonZero(yellow[:, :wx]) > 40 * scale**2:
-            nx, ny, nw, nh = cv2.boundingRect(yellow[:, :wx])
-            name = (x + nx, y + ny, x + nx + nw, y + ny + nh)
-        body.append((x + wx, y + wy, x + wx + ww, y + wy + wh))
-        selected[y:bottom, x:right] = white
-    if name:
-        x, y, right, bottom = name
-        selected[y:bottom, x:right] = gold[y:bottom, x:right]
-    return Region(selected, tuple(body), name, rejected, mask)
+    ink = mask | gold
+    if (
+        fast_single
+        and prior is not None
+        and len(prior.lines) == 1
+        and not prior.incomplete
+        and (band := projected_band(ink, scale))
+    ):
+        candidate = crop_rows(mask, gold, (band,), scale)
+        if same(prior, candidate):
+            return candidate
+    return crop_rows(mask, gold, _bands(ink, scale), scale)
 
 
 def same(a, b):
-    if a is None or b is None or a.mask.shape != b.mask.shape or len(a.lines) != len(b.lines):
+    if (
+        a is None
+        or b is None
+        or a.mask.shape != b.mask.shape
+        or len(a.lines) != len(b.lines)
+        or a.incomplete != b.incomplete
+        or a.clipped != b.clipped
+    ):
         return False
     delta = cv2.absdiff(a.mask, b.mask)
     area = max(1, cv2.countNonZero(a.mask), cv2.countNonZero(b.mask))

@@ -1,0 +1,20 @@
+tag = "v0.2.0-rc.5"
+repository = "Space-ash/silverpalace_autosubtitle"
+
+[tools]
+pyinstaller = "6.22.3"
+sevenzip_version = "26.06"
+sevenzip_url = "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-extra.7z"
+sevenzip_distribution_sha256 = "396c180f12d2247c24b0b1fcd482c6fc2a2700f61211ffede1061dd971f5e104"
+sevenzip_x64_sha256 = "dd3757f31c97e33776f2590317d4fb12f2da075db3dbb1e3f94d0f2a01d84ffa"
+inno_version = "6.7.4"
+inno_url = "https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe"
+inno_distribution_sha256 = "a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c"
+unpacker_url = "https://github.com/jrathlev/InnoUnpacker-Windows-GUI/releases/download/ui_2_2_14/innounp-2.zip"
+unpacker_distribution_sha256 = "078ddb005aa17e669f0b5545980bff92200f7401418174172dca0d75f9e5d8f0"
+
+[tools.inno_files]
+"ISCC.exe" = "f02fa0e5f237b47d7ed1edae9b991866ec94fe02af61eb6a73e94f92fe8e0604"
+"ISCmplr.dll" = "236555054ca65194c69544b4ef1d49ea345259745f5c4a2005aca7b5674e7cff"
+"Setup.e32" = "0c94d43e2c0f4d8371a2e1813b5446f3bc85ece3211dc4a6676159b534bbc483"
+"SetupLdr.e32" = "998c58046b0808e75a030859962e1fe1ea600e8a5cf4646b09aadce77342c1a9"

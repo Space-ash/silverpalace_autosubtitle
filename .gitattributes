@@ -1,2 +1,5 @@
 * text=auto eol=lf
 *.cmd text eol=crlf
+src/spas/resources/fonts/**/OFL.txt -text
+*.ttf binary
+*.otf binary

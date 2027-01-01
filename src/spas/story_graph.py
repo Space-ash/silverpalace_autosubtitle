@@ -70,8 +70,10 @@ class Compiler:
         self.ids = set()
         self.stats = Counter()
 
-    def compile(self, tasks):
+    def compile(self, tasks, check=None):
         for task_id, task in tasks.items():
+            if check:
+                check()
             task_id = identifier(task_id)
             self.stats["tasks"] += 1
             scenes = task["scenarios"]
@@ -80,6 +82,8 @@ class Compiler:
             counts = Counter(identifier(scene["id"]) for scene in scenes)
             self.ordinals = Counter()
             for index, scene in enumerate(scenes):
+                if check:
+                    check()
                 scene_id = identifier(scene["id"])
                 self.base = (task_id, scene_id)
                 self.category = scene.get("type", "")

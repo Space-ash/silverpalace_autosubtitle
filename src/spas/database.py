@@ -45,19 +45,19 @@ def unique(pairs):
     return result
 
 
-def populate(db, data):
+def populate(db, data, check=None):
     if data["_meta"]["schema_version"] != "1.0":
         raise ValueError("不支持的 Wiki 结构版本")
     for key, person in data["speakers"].items():
         zh, en = languages({} if person is None else person)
         db.execute("INSERT INTO speakers VALUES (?,?,?)", (identifier(key), zh, en))
-    stats = Compiler(db, data["texts"]).compile(data["tasks"])
+    stats = Compiler(db, data["texts"]).compile(data["tasks"], check=check)
     if not db.execute("SELECT 1 FROM texts WHERE norm<>'' AND en<>'' LIMIT 1").fetchone():
         raise ValueError("没有可用的中英对白")
     return stats
 
 
-def build(source, destination=None):
+def build(source, destination=None, *, upstream=None, check=None):
     destination = destination or default_path()
     if source.resolve() in (destination.resolve(), previous_path(destination).resolve()):
         raise ValueError("源文件不能覆盖数据库或其备份")
@@ -66,6 +66,8 @@ def build(source, destination=None):
     if len(raw) > 64 * 1024**2:
         raise ValueError("文件超过 64 MiB")
     data = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique)
+    if check:
+        check()
     destination.parent.mkdir(parents=True, exist_ok=True)
     fd, temp = tempfile.mkstemp(dir=destination.parent, suffix=".part")
     os.close(fd)
@@ -75,7 +77,7 @@ def build(source, destination=None):
             db.executescript(SCHEMA + GRAPH_SCHEMA)
             db.execute(f"PRAGMA user_version={DB_VERSION}")
             try:
-                stats = populate(db, data)
+                stats = populate(db, data, check)
             except (KeyError, TypeError, AttributeError, sqlite3.IntegrityError) as exc:
                 raise ValueError("无效的剧情结构、说话人或文本引用") from exc
             metadata = dict(
@@ -85,9 +87,13 @@ def build(source, destination=None):
                 sha256=hashlib.sha256(raw).hexdigest(),
                 imported=datetime.now(UTC).isoformat(),
             )
+            if upstream:
+                metadata.update(upstream)
             db.executemany("INSERT INTO metadata VALUES (?,?)", metadata.items())
             db.commit()
             validate(db)
+        if check:
+            check()
         if destination.is_file():
             backup(destination, previous_path(destination), skip_invalid=True)
         os.replace(temp, destination)

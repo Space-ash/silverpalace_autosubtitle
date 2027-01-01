@@ -20,10 +20,10 @@ def test_physical_layout(w, h, dpi):
     client = Rect(-w, 0, w, h)
     target = replace(TARGET, client=client, dpi=dpi)
     x, y, right, bottom = target.window_crop(w, h)
-    assert x == pytest.approx(0.15 * w, abs=1)
-    assert y == pytest.approx(0.79 * h, abs=1)
-    assert right == pytest.approx(0.85 * w, abs=1)
-    assert bottom == pytest.approx(0.89 * h, abs=1)
+    assert x == pytest.approx(0.20 * w, abs=1)
+    assert y == pytest.approx(0.82 * h, abs=1)
+    assert right == pytest.approx(0.80 * w, abs=1)
+    assert bottom == pytest.approx(0.90 * h, abs=1)
     assert bottom < client.english.y
     assert client.english.relative(client)[3] <= h
 
@@ -32,7 +32,7 @@ def test_decorated_window_and_clipping():
     client = Rect(10, 30, 1280, 720)
     target = replace(TARGET, client=client, bounds=Rect(8, 0, 1284, 752))
     x, y, r, b = target.window_crop(1284, 752)
-    assert (x, y, r, b) == (194, 599, 1090, 671)
+    assert (x, y, r, b) == (258, 620, 1026, 678)
     with pytest.raises(ValueError):
         target.window_crop(1400, 900)
     with pytest.raises(ValueError):

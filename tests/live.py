@@ -19,9 +19,9 @@ from spas.worker import Session, Worker
 
 def select_game():
     candidates = [
-        identity
-        for title, identity in list_windows()
-        if title.split("  ·  ")[0].casefold() == "silverpalaceclient-win64-shipping.exe"
+        window.identity
+        for window in list_windows()
+        if window.process.casefold() == "silverpalaceclient-win64-shipping.exe"
     ]
     if len(candidates) != 1:
         raise SystemExit("Expected exactly one visible Silver Palace game client")
@@ -31,7 +31,7 @@ def select_game():
 def score_overlay(overlay, target):
     import mss
 
-    box = target.client.english
+    box = target.english
     rendered = overlay.frame
     if rendered is None:
         return None

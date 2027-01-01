@@ -1,8 +1,6 @@
 import pytest
-from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication
 
-from spas.controls import Calibration
 from spas.dialogue_tracker import Context
 from spas.matcher import Matcher
 from spas.model import Line, Position, normalize
@@ -137,21 +135,12 @@ def test_inference_rejects_repeated_templates_until_context_is_unique():
     )
 
 
-def test_local_player_settings_round_trip(tmp_path):
-    qt = QApplication.instance() or QApplication([])
-    path = str(tmp_path / "profile.ini")
-    calibration = Calibration(QSettings(path, QSettings.IniFormat))
-    calibration.player.setText("小鱼 Nova")
-    calibration.gender.setCurrentIndex(2)
-    reopened = Calibration(QSettings(path, QSettings.IniFormat))
-    assert reopened.player.text() == "小鱼 Nova" and reopened.gender.currentIndex() == 2
-    qt.processEvents()
-
-
 def test_long_english():
     app = QApplication.instance() or QApplication([])
     sentence = "The last train has already left, but if we follow the steps to the river we should still reach the old bridge before sunrise. We can meet the others at the tea house, just as we promised them last summer."
     for width, height in [(1843, 94), (920, 47)]:
-        _font, lines = wrap_text(sentence, width, height)
+        from PySide6.QtGui import QFont
+
+        lines = wrap_text(sentence, width, height, QFont("Segoe UI"), round(height * 34 / 94), 2)
         assert len(lines) == 2 and " ".join(lines) == sentence
     app.processEvents()

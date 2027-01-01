@@ -1,0 +1,21 @@
+RapidOCR ONNX models distributed with SPAS for Windows
+
+The upstream model weights are copyright Baidu and/or the applicable
+PaddleOCR rights holders. The PaddleOCR inference models were converted to
+ONNX and packaged by RapidOCR. SPAS redistributes the unchanged binaries from
+the rapidocr-onnxruntime 1.4.4 wheel. These three registered artifacts use
+Apache-2.0. The distribution includes the license in RapidOCR-LICENSE.txt.
+
+Files and SHA-256 identities:
+ch_PP-OCRv4_det_infer.onnx (ch_PP-OCRv4_det_mobile)
+d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9
+ch_PP-OCRv4_rec_infer.onnx (ch_PP-OCRv4_rec_mobile)
+48fc40f24f6d2a207a2b1091d3437eb3cc3eb6b676dc3ef9c37384005483683b
+ch_ppocr_mobile_v2.0_cls_infer.onnx (ch_ppocr_mobile_v2.0_cls_mobile)
+e47acedf663230f8863ff1ab0e64dd2d82b838fceb5957146dab185a89d6215c
+
+PaddleOCR upstream: https://github.com/PaddlePaddle/PaddleOCR
+RapidOCR model attribution and license:
+https://github.com/RapidAI/RapidOCR/blob/7273a2a8f96ec140036b21888f7256e4d035078f/python/MODEL_LICENSES.md
+Artifact registry:
+https://github.com/RapidAI/RapidOCR/blob/7273a2a8f96ec140036b21888f7256e4d035078f/python/rapidocr/default_models.yaml

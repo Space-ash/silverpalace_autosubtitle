@@ -8,6 +8,8 @@ from statistics import median
 from threading import Lock
 from typing import Literal
 
+from .timeline import Timeline
+
 trace = logging.getLogger("spas.subtitle.latency")
 CATEGORIES = (
     ("shown", "全部上屏"),
@@ -98,6 +100,9 @@ class Timing:
     layer_submitted_at: float | None = None
     surface_ms: float | None = None
     layout_ms: float | None = None
+    font_ms: float | None = None
+    wrap_ms: float | None = None
+    glyph_ms: float | None = None
     window_ms: float | None = None
 
     @property
@@ -142,6 +147,9 @@ class Timing:
         for name, ms in (
             ("图层位图分配", self.surface_ms),
             ("文本布局与字形", self.layout_ms),
+            ("字体选择", self.font_ms),
+            ("换行测宽", self.wrap_ms),
+            ("字形路径", self.glyph_ms),
             ("Win32 图层窗口创建", self.window_ms),
         ):
             if ms is not None:
@@ -164,7 +172,9 @@ class Exposure:
 
 
 class Latency:
-    def __init__(self):
+    def __init__(self, *, detailed=True):
+        self.detailed = detailed
+        self.timeline = Timeline() if detailed else None
         self.lock = Lock()
         self.samples = defaultdict(lambda: deque(maxlen=256))
         self.last = None
@@ -185,12 +195,26 @@ class Latency:
         with self.lock:
             self.last_caption = self.blank_at = None
 
+    def event(self, kind, **details):
+        if self.timeline:
+            self.timeline.add(kind, **details)
+
     def subtitle_presented(self, text, line_id, ticket, at, *, reused=False):
+        if not self.detailed:
+            return
         text = " ".join(text.split())
         with self.lock:
             if not text:
                 if self.last_caption and self.blank_at is None:
                     self.blank_at = at
+                    _, previous_id, previous_ticket = self.last_caption
+                    self.event(
+                        "clear",
+                        ticket=previous_ticket,
+                        caption=previous_id,
+                        at=at,
+                        reason="no_caption",
+                    )
                 return
             if self.last_caption:
                 previous_text, previous_id, previous_ticket = self.last_caption
@@ -202,10 +226,14 @@ class Latency:
                     gap = at - self.blank_at
                     if previous_text == text and gap >= 0:
                         self.samples["same_english_gap"].append({"空白时长": gap * 1000})
+                        self.event(
+                            "restore", ticket=ticket, caption=line_id, at=at, duration=gap * 1000
+                        )
                     if line_id and previous_id == line_id and 0 <= gap <= 1.0:
                         self.turns["same_id_after_blank"] += 1
             self.last_caption = (text, line_id, ticket)
             self.blank_at = None
+            self.event("reuse" if reused else "submit", ticket=ticket, caption=line_id, at=at)
 
     def turn_event(self, reason):
         with self.lock:
@@ -230,7 +258,7 @@ class Latency:
             self.predictions[outcome] += 1
             if reason:
                 self.cancellations[reason] += 1
-            if outcome != "unverified":
+            if self.detailed and outcome != "unverified":
                 self.samples["confirmation"].append(
                     {"变化至 OCR 最终确认": (now - ticket.timing.changed_at) * 1000}
                 )
@@ -283,6 +311,8 @@ class Latency:
             self.early_submissions[source] += 1
 
     def record(self, kind, timing, end, key, *, turn=None):
+        if not self.detailed:
+            return
         stages = timing.stages(end, kind)
         trace.debug("latency %s kind=%s timing=%r stages_ms=%r", key, kind, timing, stages)
         with self.lock:
@@ -299,6 +329,8 @@ class Latency:
                         self.samples["ocr_first"].append(stages)
 
     def warmup(self, milliseconds):
+        if not self.detailed:
+            return
         trace.debug("warmup ms=%.1f", milliseconds)
         with self.lock:
             self.samples["warmup"].append({"模型预热": milliseconds})

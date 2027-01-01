@@ -22,13 +22,26 @@ def engine():
     )
 
 
-def recognize(image):
+def recognize(image, *, crop=None):
     if isinstance(image, Path):
         import cv2
 
         image = cv2.imdecode(np.fromfile(image, dtype=np.uint8), cv2.IMREAD_COLOR)
         if image is None:
             raise ValueError("图片解码失败")
+    if crop is not None:
+        from .detection import locate
+        from .geometry import Rect
+        from .reading import read_region
+
+        height, width = image.shape[:2]
+        box = crop(Rect(0, 0, width, height))
+        strip = image[box.y : box.y + box.h, box.x : box.x + box.w]
+        region = locate(strip, height / 1440)
+        if region is None or region.incomplete:
+            return "", 0
+        reading = read_region(strip, region, with_name=False)
+        return reading.text, reading.confidence
     rows, _ = engine()(image, use_cls=False)
     rows = rows or []
     text = "".join(row[1] for row in rows)

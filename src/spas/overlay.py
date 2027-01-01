@@ -9,14 +9,25 @@ from zlib import crc32
 
 import win32con as wc
 import win32gui as gui
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter, QPainterPath, QPen
+from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetricsF,
+    QImage,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QRawFont,
+    QTextLayout,
+)
+
+from .geometry import SubtitleStyle
+from .subtitle_fonts import builtin_fonts, resolve_font
 
 STYLES = wc.WS_EX_LAYERED | wc.WS_EX_TRANSPARENT | wc.WS_EX_TOOLWINDOW | wc.WS_EX_NOACTIVATE
-FONT_FAMILY = "Segoe UI"
 FONT_WEIGHT = QFont.DemiBold
-FILL = "white"
-STROKE = "black"
+DEFAULT_STYLE = SubtitleStyle()
 trace = logging.getLogger("spas.subtitle.overlay")
 
 
@@ -84,66 +95,169 @@ def submit_frame(hwnd, box, image):
         gui.DeleteDC(dc)
 
 
-def wrap_text(text, width, height):
-    """Measure actual glyphs, fitting two lines before resorting to path scaling."""
-    text = " ".join(text.split())
-    font = QFont(FONT_FAMILY)
-    font.setWeight(FONT_WEIGHT)
-    start = max(8, round(height * 34 / 94))
-    cuts = [i for i, char in enumerate(text) if char == " "]
-    cut = min(cuts, key=lambda i: abs(i - len(text) / 2)) if cuts else len(text) // 2
-    lines = [text[:cut].rstrip(), text[cut:].lstrip()]
-    for px in range(start, 5, -1):
+def wrap_text(text, width, height, font, size, max_lines):
+    """Fit physical glyph metrics, preferring the requested size and word boundaries."""
+    physical = isinstance(font, QRawFont)
+    if not physical:
+        font.setWeight(FONT_WEIGHT)
+
+    def layout(px):
         font.setPixelSize(px)
-        measure = QFontMetricsF(font).horizontalAdvance
-        available = max(1, width - 12)
-        if measure(text) <= available:
-            return font, [text]
-        if 2 * px * 1.24 <= height - 4 and max(map(measure, lines)) <= available:
-            return font, lines
-    return font, lines
+        if physical:
+            return wrap_physical(text, width, height, font, max_lines)
+        metrics = QFontMetricsF(font)
+        if metrics.horizontalAdvance(text) <= width:
+            return [text]
+        if max_lines < 2 or metrics.height() + px * 1.24 > height:
+            return None
+        shaped = QTextLayout(text, font)
+        shaped.beginLayout()
+        first = shaped.createLine()
+        first.setLineWidth(width)
+        cut = first.textLength()
+        shaped.endLayout()
+        if 0 < cut < len(text) and metrics.horizontalAdvance(text[cut:].lstrip()) <= width:
+            return [text[:cut].rstrip(), text[cut:].lstrip()]
+        return None
+
+    if lines := layout(size):
+        return lines
+    low, high = max(1, round(size * 0.6)), size - 1
+    best = None
+    while low <= high:
+        middle = (low + high) // 2
+        if lines := layout(middle):
+            best = middle, lines
+            low = middle + 1
+        else:
+            high = middle - 1
+    if best:
+        font.setPixelSize(best[0])
+        return best[1]
+    font.setPixelSize(size)
+    cut = text.rfind(" ", 0, len(text) // 2 + 1)
+    if max_lines == 2 and 0 < cut < len(text):
+        return [text[:cut], text[cut + 1 :]]
+    return [text]
 
 
-def render_frame(box, dpi, text, *, costs=None):
+def physical_run(font, text):
+    glyphs = font.glyphIndexesForString(text)
+    return glyphs, font.advancesForGlyphIndexes(glyphs, QRawFont.KernedAdvances)
+
+
+def wrap_physical(text, width, height, font, max_lines):
+    _, advances = physical_run(font, text)
+    if sum(step.x() for step in advances) <= width:
+        return [text]
+    if max_lines < 2 or font.ascent() + font.descent() + font.pixelSize() * 1.24 > height:
+        return None
+    total = cut = 0
+    for cut, step in enumerate(advances):
+        total += step.x()
+        if total > width:
+            break
+    space = text.rfind(" ", 0, cut + 1)
+    cut = space if space > 0 else cut
+    if 0 < cut < len(text):
+        tail = text[cut:].lstrip()
+        if sum(step.x() for step in physical_run(font, tail)[1]) <= width:
+            return [text[:cut].rstrip(), tail]
+    return None
+
+
+def subtitle_font(key, fonts):
+    if fonts is None:
+        system, builtins, _ = builtin_fonts()
+        face, legacy = resolve_font(key, system, builtins, {})
+    else:
+        face, legacy = fonts.resolve(key)
+    if face is not None:
+        return QRawFont(face.raw)
+    return QFont(legacy)
+
+
+def subtitle_path(font, text):
+    path = QPainterPath()
+    if isinstance(font, QRawFont):
+        glyphs, advances = physical_run(font, text)
+        x = 0.0
+        for glyph, step in zip(glyphs, advances, strict=True):
+            path.addPath(font.pathForGlyph(glyph).translated(x, 0))
+            x += step.x()
+    else:
+        path.addText(0, 0, font, text)
+    return path
+
+
+def render_frame(box, text, *, content_height, style=DEFAULT_STYLE, fonts=None, costs=None):
     started = perf_counter()
     image = QImage(box.w, box.h, QImage.Format_ARGB32_Premultiplied)
     if image.isNull():
         raise RuntimeError("subtitle frame allocation failed")
-    ratio = dpi / 96
-    image.setDevicePixelRatio(ratio)
+    # The client, glyphs and layered-window bitmap all use physical pixels.
+    # Qt only scales the final image when drawing the panel preview.
     image.fill(Qt.transparent)
     if costs is not None:
         costs["surface_ms"] = (perf_counter() - started) * 1000
+    text = " ".join(text.split())
     if not text:
         return image
 
-    width, height = box.w / ratio, box.h / ratio
+    width, height = box.w, box.h
+    scale = content_height / 1440
+    outline = style.stroke * scale
+    padding = max(1, round(5 * scale)) + outline
     started = perf_counter()
-    font, lines = wrap_text(text, width, height)
+    font = subtitle_font(style.font, fonts)
+    if costs is not None:
+        costs["font_ms"] = (perf_counter() - started) * 1000
+    wrapping = perf_counter()
+    lines = wrap_text(
+        text,
+        width - 2 * padding,
+        height - 2 * padding,
+        font,
+        max(1, round(style.size * scale)),
+        style.lines,
+    )
+    glyphs = perf_counter()
     path = QPainterPath()
     for i, line in enumerate(lines):
-        row = QPainterPath()
-        row.addText(0, 0, font, line)
+        row = subtitle_path(font, line)
         row.translate(-row.boundingRect().center().x(), i * font.pixelSize() * 1.24)
         path.addPath(row)
     bounds = path.boundingRect()
     if costs is not None:
+        costs["wrap_ms"] = (glyphs - wrapping) * 1000
+        costs["glyph_ms"] = (perf_counter() - glyphs) * 1000
         costs["layout_ms"] = (perf_counter() - started) * 1000
     painter = QPainter(image)
     painter.setRenderHint(QPainter.Antialiasing)
+    if style.background:
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(0, 0, 0, round(255 * style.background / 100)))
+        painter.drawRoundedRect(QRectF(0, 0, width, height), 6 * scale, 6 * scale)
     painter.translate(width / 2, height / 2)
-    scale = min(
+    fit = min(
         1,
-        max(1, width - 8) / max(1, bounds.width()),
-        max(1, height - 4) / max(1, bounds.height()),
+        max(1, width - 2 * padding) / max(1, bounds.width()),
+        max(1, height - 2 * padding) / max(1, bounds.height()),
     )
-    painter.scale(scale, scale)
+    painter.scale(fit, fit)
     painter.translate(-bounds.center())
-    painter.strokePath(
-        path,
-        QPen(QColor(STROKE), max(2, height * 4 / 94), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin),
-    )
-    painter.fillPath(path, QColor(FILL))
+    if outline:
+        painter.strokePath(
+            path,
+            QPen(
+                QColor(style.stroke_color),
+                2 * outline / fit,
+                Qt.SolidLine,
+                Qt.RoundCap,
+                Qt.RoundJoin,
+            ),
+        )
+    painter.fillPath(path, QColor(style.color))
     painter.end()
     return image
 
@@ -158,10 +272,14 @@ class Presentation:
     surface_ms: float
     layout_ms: float | None
     window_ms: float | None
+    font_ms: float | None = None
+    wrap_ms: float | None = None
+    glyph_ms: float | None = None
 
 
 class Overlay:
-    def __init__(self):
+    def __init__(self, fonts=None):
+        self.fonts = fonts
         self.hwnd = None
         self.frame = None
         self.content = None
@@ -179,8 +297,15 @@ class Overlay:
         text = " ".join(text.split())
         if not visible and not text:
             return True
-        box = target.client.english
-        content = (box, target.dpi, text, FONT_FAMILY, FONT_WEIGHT, FILL, STROKE)
+        box = target.client.safe_english(
+            target.english, target.chinese, adjust=True, monitor=target.monitor
+        )
+        if box is None:
+            self.hide("unsafe_position")
+            return False
+        style = target.subtitle_style
+        font_signature = self.fonts.signature(style.font) if self.fonts else None
+        content = (box, target.dpi, target.client.h, text, style, font_signature)
         if visible and content == self.content:
             self.ticket = ticket
             self.reused = True
@@ -188,7 +313,9 @@ class Overlay:
         tag = ticket.trace_id if ticket else context
         trace.debug("display_request %s visible=%s english=%r", tag, visible, text)
         costs = {}
-        frame = render_frame(box, target.dpi, text, costs=costs)
+        frame = render_frame(
+            box, text, style=style, content_height=target.client.h, fonts=self.fonts, costs=costs
+        )
         painted_at = perf_counter()
         if self.hwnd is None:
             self.hwnd = gui.CreateWindowEx(
@@ -221,6 +348,9 @@ class Overlay:
             costs["surface_ms"],
             costs.get("layout_ms"),
             costs.get("window_ms"),
+            costs.get("font_ms"),
+            costs.get("wrap_ms"),
+            costs.get("glyph_ms"),
         )
         if trace.isEnabledFor(logging.DEBUG):
             trace.debug(

@@ -1,6 +1,7 @@
 import ctypes as ct
 import os
 from ctypes import wintypes as wt
+from dataclasses import dataclass
 
 import psutil
 import pywintypes
@@ -9,6 +10,13 @@ import win32gui as gui
 import win32process
 
 from .geometry import Rect, Target
+
+
+@dataclass(frozen=True)
+class Window:
+    process: str
+    title: str
+    identity: tuple[int, int]
 
 
 def list_windows():
@@ -21,12 +29,35 @@ def list_windows():
             pid = win32process.GetWindowThreadProcessId(hwnd)[1]
             if pid != os.getpid():
                 exe = psutil.Process(pid).name()
-                items.append((f"{exe}  ·  {gui.GetWindowText(hwnd)[:65]}", (hwnd, pid)))
+                items.append(Window(exe, gui.GetWindowText(hwnd)[:65], (hwnd, pid)))
         except (psutil.Error, pywintypes.error):
             pass
 
     gui.EnumWindows(collect, None)
     return items
+
+
+def window_exists(identity):
+    if identity is None:
+        return False
+    hwnd, pid = identity
+    try:
+        return gui.IsWindow(hwnd) and win32process.GetWindowThreadProcessId(hwnd)[1] == pid
+    except (OSError, pywintypes.error):
+        return False
+
+
+def client_rect(identity):
+    if not window_exists(identity):
+        return None
+    try:
+        hwnd, _ = identity
+        _, _, w, h = gui.GetClientRect(hwnd)
+        if w >= 200 and h >= 150 and not gui.IsIconic(hwnd):
+            return Rect(*gui.ClientToScreen(hwnd, (0, 0)), w, h)
+    except (OSError, pywintypes.error):
+        pass
+    return None
 
 
 def foreground(identity):

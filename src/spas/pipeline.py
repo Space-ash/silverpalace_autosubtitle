@@ -141,6 +141,13 @@ def evaluate(ticket, image, region, resolve, context, retry):
             if named.noise_removed and not reliable(match, named):
                 reading = replace(complete, speaker=name.text)
                 match = resolve(reading, context)
+    if (
+        region.clipped
+        and match
+        and match.line
+        and (reading.noise_removed or not reliable(match, reading))
+    ):
+        match = Match("对白触及识别区域边界 · 等待完整画面", retry=True)
     loader = getattr(resolve, "load_scene", None)
     scene = (
         loader(match.position) if loader and reliable(match, reading) and match.position else None
@@ -194,8 +201,19 @@ def expected_body_width(region, old_text, expected_text):
 
 
 class Pipeline:
-    def __init__(self, pool, resolve=None, latency=None, wake=None, *, predict=False, burst=None):
+    def __init__(
+        self,
+        pool,
+        resolve=None,
+        latency=None,
+        wake=None,
+        *,
+        predict=False,
+        burst=None,
+        fast_single=False,
+    ):
         self.pool = pool
+        self.fast_single = fast_single
         self.resolve = resolve
         self.latency = latency
         self.wake = wake
@@ -330,6 +348,11 @@ class Pipeline:
             self.caption_erased = True
             self.cleared_at = now
             self.turn_event("caption_cleared")
+            if self.latency and self.latency.detailed:
+                last = self.confirmed.result
+                self.latency.event(
+                    "lock_expired", ticket=last.ticket, caption=last.match.line.id, at=now
+                )
         elif self.different_since is not None or self.visual.reference is not self.gate.reference:
             self.turn_event("caption_held")
 
@@ -379,7 +402,11 @@ class Pipeline:
         elif frame != self.frame:
             self.frame = frame
             scale = self.session.target.client.h / 1440
-            self.region = locate(snap.image, scale)
+            self.region = (
+                locate(snap.image, scale, fast_single=True, prior=self.region)
+                if self.fast_single
+                else locate(snap.image, scale)
+            )
             self.gate.observe(self.region, snap.timestamp)
             self.old_present = bool(
                 self.confirmed
@@ -455,6 +482,18 @@ class Pipeline:
         if previous != self.gate.generation:
             if self.latency:
                 self.latency.turn_event("ocr_generations")
+                if self.latency.detailed and self.session:
+                    self.latency.event(
+                        "outline",
+                        frame=(
+                            self.session.generation,
+                            self.stream,
+                            self.gate.generation,
+                            snap.sequence,
+                        ),
+                        at=snap.timestamp,
+                        reason="visible" if self.region else "missing",
+                    )
             trace.debug(
                 "generation session=%s generation=%d frame=%d region=%s",
                 self.session.generation if self.session else "-",
@@ -534,7 +573,7 @@ class Pipeline:
         self.prediction_deadline(now)
         early_source = None
         ready = False
-        if self.session:
+        if self.session and self.region is not None and not self.region.incomplete:
             ready = self.gate.ready(snap.timestamp)
             if (
                 not ready
@@ -603,7 +642,14 @@ class Pipeline:
 
     def try_prediction(self, snap, now, changed_at):
         following = self.tracker.eligible()
-        if not following or not self.confirmed or self.old_present or self.suppress_prediction:
+        if (
+            not following
+            or not self.confirmed
+            or self.old_present
+            or self.suppress_prediction
+            or self.region.incomplete
+            or self.region.clipped
+        ):
             return
         if self.prediction_conflicts(following):
             self.turn_event("shape_conflict")
@@ -628,6 +674,10 @@ class Pipeline:
         self.tracker.predicted_node = following
         if self.latency:
             self.latency.prediction_started()
+            if self.latency.detailed:
+                self.latency.event(
+                    "prediction_start", ticket=ticket, caption=following.line.id, at=now
+                )
         hit = Match("单线预测 · 待 OCR 验证", line=following.line, position=following.position)
         result = Result(ticket, Reading("", 0), hit, 0, 0, timing, source="prediction")
         self.display = result
@@ -637,12 +687,21 @@ class Pipeline:
     def finish_prediction(self, outcome, now, reason=None):
         if self.pending:
             ticket = self.pending.ticket
+            predicted = self.tracker.predicted_node
             self.pending = None
             self.tracker.predicted_node = None
             trace.debug("prediction_%s %s", outcome, ticket.trace_id)
             if self.latency:
                 category = "unverified" if outcome == Verification.TIMEOUT else outcome
                 self.latency.prediction_finished(ticket, category, now, reason)
+                if self.latency.detailed:
+                    self.latency.event(
+                        "prediction_end",
+                        ticket=ticket,
+                        at=now,
+                        caption=predicted.line.id if predicted else None,
+                        reason=reason or category,
+                    )
 
     def prediction_conflicts(self, following):
         width = sum(right - left for left, _, right, _ in self.region.lines)
@@ -797,6 +856,8 @@ class Pipeline:
     def record_discard(self, timing, reason, *, validating=False):
         if self.latency:
             self.latency.ocr_discard(reason, validating=validating)
+            if self.latency.detailed:
+                self.latency.event("discard", ticket=self.ticket, reason=reason)
         if timing is not None and self.latency is not None:
             self.latency.record(
                 "discard", timing, perf_counter(), f"{self.ticket.trace_id} {reason}"
